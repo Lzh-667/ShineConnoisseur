@@ -6,6 +6,8 @@ import com.lzh.dto.ReviewDTO;
 import com.lzh.po.Review;
 
 public interface IReviewService extends IService<Review> {
+    Result followingReviews(String cursor);
+
     Result publishReview(ReviewDTO reviewDTO,Long movieId);
 
     Result listReview(Long movieId, Integer current);

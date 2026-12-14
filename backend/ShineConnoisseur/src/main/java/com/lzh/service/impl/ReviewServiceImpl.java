@@ -73,6 +73,32 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
     private VipIdentityService vipIdentityService;
     @Resource
     private CacheAfterCommitService cacheAfterCommit;
+    @Resource
+    private ReviewPublishDispatchService publishDispatchService;
+
+    @Override
+    public Result followingReviews(String cursor) {
+        Long userId = UserHolder.getUser().getId();
+        String scope = "community-following:v1:" + userId;
+        QueryWrapper<Review> filter = new QueryWrapper<Review>()
+                .eq("status", SystemConstants.REVIEW_STATUS_NORMAL)
+                .ne("user_id", userId)
+                .apply("EXISTS (SELECT 1 FROM user_follow f WHERE f.user_id = {0} AND f.follow_user_id = review.user_id)", userId)
+                .apply("EXISTS (SELECT 1 FROM user u WHERE u.id = review.user_id AND u.status = 1)")
+                .apply("EXISTS (SELECT 1 FROM movie m WHERE m.id = review.movie_id AND m.status = 1)");
+        if (cursor != null && !cursor.isBlank()) {
+            filter.and(w -> SeekCursor.apply(w, cursor, scope, "create_time", "id"));
+        }
+        filter.orderByDesc("create_time", "id");
+        List<Review> rows = reviewMapper.selectFollowing(filter, SystemConstants.MAX_PAGE_SIZE + 1);
+        boolean hasMore = rows.size() > SystemConstants.MAX_PAGE_SIZE;
+        List<Review> page = hasMore ? rows.subList(0, SystemConstants.MAX_PAGE_SIZE) : rows;
+        if (page.isEmpty()) return Result.ok(new ScrollResult<>(Collections.emptyList(), false));
+        Review last = page.getLast();
+        String next = hasMore ? SeekCursor.encode(scope, last.getCreateTime(), last.getId()) : null;
+        return Result.ok(new ScrollResult<>(buildReviewVOS(page, userId), hasMore, next));
+    }
+
     @Transactional
     @Override
     public Result publishReview(ReviewDTO reviewDTO,Long movieId) {
@@ -103,16 +129,17 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
                     return Result.fail("恢复影评失败");
                 }
                 // 恢复评分统计
-                movieService.update()
+                boolean movieUpdated = movieService.update()
                         .setSql("rating_sum = rating_sum + " + exist.getRating()
                                 + ", rating_count = rating_count + 1")
                         .eq("id", movieId)
                         .update();
                 // 恢复用户影评数量
-                userService.update()
+                boolean userUpdated = userService.update()
                         .setSql("review_count = review_count + 1")
                         .eq("id", userId)
                         .update();
+                if (!movieUpdated || !userUpdated) throw new BusinessException("恢复影评统计失败");
                 cacheAfterCommit.evict("恢复影评", RedisConstants.MOVIE_INFO_KEY + movieId);
                 syncReviewToES(exist);
                 return Result.ok();
@@ -134,16 +161,19 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
         }
         // 4. 更改各表数据
         // 4.1. 更改movie数据
-        movieService.update()
+        boolean movieUpdated = movieService.update()
                 .setSql("rating_sum = rating_sum + " + review.getRating() +
                         ", rating_count = rating_count + 1")
                 .eq("id",review.getMovieId())
                 .update();
         // 4.2. 更改user数据
-        userService.update()
+        boolean userUpdated = userService.update()
                 .setSql("review_count=review_count+1")
                 .eq("id", userId)
                 .update();
+        if (!movieUpdated || !userUpdated) throw new BusinessException("发布影评统计失败");
+        // 首次发布的分发任务与影评同事务提交，恢复分支不重复登记。
+        publishDispatchService.enqueue(review.getId(), userId);
         // 5.删除缓存
         cacheAfterCommit.evict("发布影评", RedisConstants.MOVIE_INFO_KEY + movieId);
         // 6.同步ES
@@ -189,13 +219,18 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
             return Result.fail("影评不存在");
         }
         User author = userService.getById(review.getUserId());
+        Movie movie = movieService.getById(review.getMovieId());
+        if (author == null || !Objects.equals(author.getStatus(), SystemConstants.USER_STATUS_NORMAL)
+                || movie == null || !Objects.equals(movie.getStatus(), SystemConstants.MOVIE_STATUS_NORMAL)) {
+            return Result.fail("影评不存在");
+        }
         Set<Long> likeReviewIds = getLikeReviewIds(userId, Set.of(reviewId));
         List<ReviewVO> vos = getReviewVOList(
                 List.of(review),
                 author != null ? Map.of(author.getId(), author) : Collections.emptyMap(),
                 likeReviewIds,
                 userId,
-                getMovieMap(List.of(review))
+                Map.of(movie.getId(), movie)
         );
         return Result.ok(vos.getFirst());
     }

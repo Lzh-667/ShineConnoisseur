@@ -60,4 +60,35 @@ class CacheAfterCommitServiceTest {
         var service = new CacheAfterCommitServiceImpl(mock(StringRedisTemplate.class), mock(TaskScheduler.class));
         assertThrows(IllegalStateException.class, () -> service.evict("测试", "cache:a"));
     }
+
+    @Test
+    void rollbackDoesNotInvalidateCache() {
+        var redis = mock(StringRedisTemplate.class);
+        var scheduler = mock(TaskScheduler.class);
+        TransactionSynchronizationManager.setActualTransactionActive(true);
+        TransactionSynchronizationManager.initSynchronization();
+        new CacheAfterCommitServiceImpl(redis, scheduler).evict("回滚测试", "cache:a");
+        TransactionSynchronizationManager.getSynchronizations().forEach(s -> s.afterCompletion(
+                org.springframework.transaction.support.TransactionSynchronization.STATUS_ROLLED_BACK));
+        verifyNoInteractions(redis, scheduler);
+    }
+
+    @Test
+    void persistentRedisFailureStopsAfterThreeAttemptsWithoutFailingCommittedBusiness() {
+        var redis = mock(StringRedisTemplate.class);
+        var scheduler = mock(TaskScheduler.class);
+        var pending = new java.util.ArrayList<Runnable>();
+        doAnswer(call -> { pending.add(call.getArgument(0)); return null; })
+                .when(scheduler).schedule(any(Runnable.class), any(Instant.class));
+        doThrow(new IllegalStateException("Redis 持续不可用")).when(redis).delete(List.of("cache:a"));
+        TransactionSynchronizationManager.setActualTransactionActive(true);
+        TransactionSynchronizationManager.initSynchronization();
+        new CacheAfterCommitServiceImpl(redis, scheduler).evict("有限重试", "cache:a");
+        TransactionSynchronizationManager.getSynchronizations().forEach(s -> s.afterCommit());
+        pending.get(0).run();
+        pending.get(1).run();
+        org.junit.jupiter.api.Assertions.assertEquals(2, pending.size());
+        verify(redis, times(3)).delete(List.of("cache:a"));
+        verify(scheduler, times(2)).schedule(any(Runnable.class), any(Instant.class));
+    }
 }

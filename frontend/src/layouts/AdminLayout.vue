@@ -10,6 +10,7 @@ const route = useRoute()
 const adminStore = useAdminStore()
 
 const navItems = [
+  { path: '/admin/community', label: '社区分发', icon: DataAnalysis },
   { path: '/admin', label: '控制台', icon: DataAnalysis },
   { path: '/admin/users', label: '用户管理', icon: User },
   { path: '/admin/movies', label: '电影管理', icon: Film },

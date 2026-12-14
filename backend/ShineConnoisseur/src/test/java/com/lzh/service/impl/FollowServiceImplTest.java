@@ -144,84 +144,40 @@ class FollowServiceImplTest {
         assertTrue(result.getSuccess());
     }
 
-    // ==================== 判断是否关注 ====================
-
     @Test
-    void isFollow_redisHit_isFollowed_returnsTrue() {
-        String key = RedisConstants.FOLLOWING_KEY + 1L;
-        when(stringRedisTemplate.hasKey(key)).thenReturn(true);
-        when(zSetOperations.score(key, "2")).thenReturn(1.0);
-
-        var result = followService.isFollow(2L);
-
-        assertTrue(result.getSuccess());
-        assertTrue((Boolean) result.getData());
+    void relationLookupUsesDatabaseEvenWhenLegacyCacheIsStale() {
+        when(followQueryChain.exists()).thenReturn(true);
+        assertEquals(true,followService.isFollow(2L).getData());
+        when(followQueryChain.exists()).thenReturn(false);
+        assertEquals(false,followService.isFollow(2L).getData());
+        verify(followQueryChain,times(2)).eq("follow_user_id",2L);
+        verify(stringRedisTemplate,never()).hasKey(anyString());
+        verify(followQueryChain,never()).list();
     }
 
     @Test
-    void isFollow_redisHit_notFollowed_returnsFalse() {
-        String key = RedisConstants.FOLLOWING_KEY + 1L;
-        when(stringRedisTemplate.hasKey(key)).thenReturn(true);
-        when(zSetOperations.score(key, "2")).thenReturn(null);
-
-        var result = followService.isFollow(2L);
-
-        assertTrue(result.getSuccess());
-        assertFalse((Boolean) result.getData());
-    }
-
-    @Test
-    void isFollow_redisMiss_rebuildsFromDB() {
-        String key = RedisConstants.FOLLOWING_KEY + 1L;
-        when(stringRedisTemplate.hasKey(key)).thenReturn(false);
-        UserFollow uf = new UserFollow();
-        uf.setUserId(1L);
-        uf.setFollowUserId(2L);
-        uf.setCreateTime(LocalDateTime.now());
-        when(followQueryChain.list()).thenReturn(List.of(uf));
-        when(zSetOperations.add(anyString(), anyString(), anyDouble())).thenReturn(true);
-        when(stringRedisTemplate.expire(anyString(), anyLong(), any(TimeUnit.class))).thenReturn(true);
-
-        var result = followService.isFollow(2L);
-
-        assertTrue(result.getSuccess());
-        assertTrue((Boolean) result.getData());
-    }
-
-    // ==================== 获取粉丝列表 ====================
-
-    @Test
-    void getFollowerList_redisHit_returnsList() {
-        String key = RedisConstants.FOLLOWER_KEY + 1L;
-        when(zSetOperations.size(key)).thenReturn(2L);
-        when(zSetOperations.reverseRange(eq(key), anyLong(), anyLong())).thenReturn(Set.of("3", "4"));
-        when(userService.listByIds(anyList())).thenReturn(List.of(buildUser(3L), buildUser(4L)));
-
-        var result = followService.getFollowerList(1);
-
-        assertTrue(result.getSuccess());
-    }
-
-    @Test
-    void getFollowingList_dbHit_returnsList() {
-        String key = RedisConstants.FOLLOWING_KEY + 1L;
-        when(zSetOperations.size(key)).thenReturn(0L);
-
-        Page<UserFollow> page = new Page<>(1, 10);
-        page.setRecords(List.of(buildUserFollow(1L, 2L), buildUserFollow(1L, 3L)));
-        page.setTotal(2);
+    void relationshipPagesRetainDatabaseOrderAndTotalWithoutFullRebuild() {
+        Page<UserFollow> page=new Page<>(1,10);
+        page.setTotal(1001);
+        page.setRecords(List.of(buildUserFollow(1L,3L),buildUserFollow(1L,2L)));
         when(followQueryChain.page(any(Page.class))).thenReturn(page);
+        when(userService.listByIds(anyList())).thenReturn(List.of(buildUser(2L),buildUser(3L)));
+        var result=(com.lzh.common.PageResult<UserDTO>)followService.getFollowingList(1).getData();
+        assertEquals(1001,result.getTotal());
+        assertEquals(List.of(3L,2L),result.getRecords().stream().map(UserDTO::getId).toList());
+        verify(followQueryChain).orderByDesc("create_time");
+        verify(followQueryChain).orderByDesc("id");
+        verify(followQueryChain,never()).list();
+        verify(zSetOperations,never()).add(anyString(),anyString(),anyDouble());
+    }
 
-        // 重建缓存时也会调用 list()。
-        when(followQueryChain.list()).thenReturn(List.of(buildUserFollow(1L, 2L), buildUserFollow(1L, 3L)));
-
-        when(zSetOperations.add(anyString(), anyString(), anyDouble())).thenReturn(true);
-        when(stringRedisTemplate.expire(anyString(), anyLong(), any(TimeUnit.class))).thenReturn(true);
-        when(userService.listByIds(anyList())).thenReturn(List.of(buildUser(2L), buildUser(3L)));
-
-        var result = followService.getFollowingList(1);
-
-        assertTrue(result.getSuccess());
+    @Test
+    void outOfRangeDatabasePagePreservesTotal() {
+        Page<UserFollow> page=new Page<>(3,10);
+        page.setTotal(15); page.setRecords(List.of());
+        when(followQueryChain.page(any(Page.class))).thenReturn(page);
+        var result=(com.lzh.common.PageResult<?>)followService.getFollowerList(3).getData();
+        assertEquals(15,result.getTotal()); assertTrue(result.getRecords().isEmpty());
     }
 
     // ==================== 辅助方法 ====================
@@ -241,32 +197,6 @@ class FollowServiceImplTest {
         uf.setFollowUserId(followUserId);
         uf.setCreateTime(LocalDateTime.now());
         return uf;
-    }
-
-    @Test
-    void outOfRangeRedisPagesRetainTotal() {
-        when(zSetOperations.size(anyString())).thenReturn(15L);
-        when(zSetOperations.reverseRange(anyString(), anyLong(), anyLong())).thenReturn(Set.of());
-        var following = (com.lzh.common.PageResult<?>) followService.getFollowingList(3).getData();
-        var followers = (com.lzh.common.PageResult<?>) followService.getFollowerList(3).getData();
-        assertEquals(15L, following.getTotal());
-        assertEquals(15L, followers.getTotal());
-        followService.getFollowingList(0);
-        verify(zSetOperations).reverseRange(RedisConstants.FOLLOWING_KEY + 1L, 0, 9);
-    }
-
-
-    @Test
-    void largeFollowSetsDoNotTriggerFullCacheRebuild() {
-        when(zSetOperations.size(anyString())).thenReturn(0L);
-        Page<UserFollow> page = new Page<>(1, 10);
-        page.setTotal(1001);
-        page.setRecords(List.of());
-        when(followQueryChain.page(any(Page.class))).thenReturn(page);
-        when(userService.listByIds(anyList())).thenReturn(List.of());
-        followService.getFollowingList(1);
-        followService.getFollowerList(1);
-        verify(followQueryChain, never()).list();
     }
 
 }

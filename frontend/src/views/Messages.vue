@@ -16,7 +16,7 @@ const current = ref(1)
 const total = ref(0)
 const activeType = ref('')
 
-const typeLabels = { 0: '关注', 1: '点赞影评', 2: '评论影评', 3: '点赞评论', 4: '回复评论' }
+const typeLabels = { 0: '关注', 1: '点赞影评', 2: '评论影评', 3: '点赞评论', 4: '回复评论', 5: '影评发布' }
 const types = [
   { value: '', label: '全部' },
   { value: '0', label: '关注' },
@@ -24,6 +24,7 @@ const types = [
   { value: '2', label: '评论影评' },
   { value: '3', label: '点赞评论' },
   { value: '4', label: '回复评论' },
+  { value: '5', label: '影评发布' },
 ]
 
 async function load() {
@@ -50,9 +51,8 @@ async function handleMarkRead(msg) {
 async function handleMarkAllRead() {
   try {
     await markAllMessagesRead()
-    const unreadBefore = list.value.filter(m => m.status === 0).length
     list.value.forEach(m => m.status = 1)
-    userStore.decreaseUnread(unreadBefore)
+    await userStore.fetchUnreadCount()
     ElMessage.success('已全部标记已读')
   } catch { /* 错误已提示 */ }
 }

@@ -17,6 +17,8 @@ services:
       - ./docker/mysql/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
       - ./docker/mysql/02-payment-refund.sql:/docker-entrypoint-initdb.d/02-payment-refund.sql:ro
       - ./docker/mysql/03-pagination-indexes.sql:/docker-entrypoint-initdb.d/03-pagination-indexes.sql:ro
+      - ./docker/mysql/04-community.sql:/docker-entrypoint-initdb.d/04-community.sql:ro
+      - ./docker/mysql/05-community-v2.sql:/docker-entrypoint-initdb.d/05-community-v2.sql:ro
       - ./backend/ShineConnoisseur/src/main/resources/db/migrate_index_optimization.sql:/docker-entrypoint-initdb.d/04-index-optimization.sql:ro
     networks:
       - shine-network
@@ -172,6 +174,9 @@ services:
     build:
       context: ./backend/ShineConnoisseur
       dockerfile: Dockerfile
+      args:
+        JAVA_BUILD_IMAGE: ${JAVA_BUILD_IMAGE:-maven:3.9-eclipse-temurin-21}
+        JAVA_RUNTIME_IMAGE: ${JAVA_RUNTIME_IMAGE:-eclipse-temurin:21-jre-alpine}
     container_name: shineconnoisseur-backend
     restart: unless-stopped
     ports:
@@ -192,6 +197,7 @@ services:
       ES_HOST: shineconnoisseur-es
       ES_PORT: "9200"
       FILE_BASE_PATH: /app/uploads/
+      COMMUNITY_PUBLISH_ENABLED: ${COMMUNITY_PUBLISH_ENABLED:-true}
       ALIPAY_APP_ID: ${ALIPAY_APP_ID:-}
       ALIPAY_SELLER_ID: ${ALIPAY_SELLER_ID:-}
       ALIPAY_APP_PRIVATE_KEY: ${ALIPAY_APP_PRIVATE_KEY:-}
@@ -229,6 +235,9 @@ services:
     build:
       context: ./frontend
       dockerfile: Dockerfile
+      args:
+        NODE_BUILD_IMAGE: ${NODE_BUILD_IMAGE:-node:22-alpine}
+        WEB_RUNTIME_IMAGE: ${WEB_RUNTIME_IMAGE:-nginx:1.27-alpine}
     container_name: shineconnoisseur-frontend
     restart: unless-stopped
     ports:
@@ -238,7 +247,8 @@ services:
     networks:
       - shine-network
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
 
 volumes:
   mysql-data:

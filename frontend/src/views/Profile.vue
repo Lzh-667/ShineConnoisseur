@@ -22,6 +22,7 @@ async function load() {
 }
 
 const menuItems = [
+  { label: '通知设置', path: '/profile/notifications', icon: ChatDotSquare },
   { label: 'VIP 专属推荐', path: '/vip/recommendations', icon: Star },
   { label: 'VIP 会员中心', path: '/vip', icon: Medal },
   { label: '编辑资料', path: '/profile/edit', icon: EditPen },

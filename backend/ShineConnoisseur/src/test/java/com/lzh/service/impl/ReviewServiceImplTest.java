@@ -62,6 +62,7 @@ class ReviewServiceImplTest {
     @Mock private IUserService userService;
     @Mock private ILikeRecordService likeRecordService;
     @Mock private MessageOutboxService outboxService;
+    @Mock private com.lzh.service.ReviewPublishDispatchService publishDispatchService;
     @Mock private CacheAfterCommitService cacheAfterCommit;
     @Mock private ReviewCommentMapper reviewCommentMapper;
     @Mock private ReviewMapper reviewMapper;
@@ -196,6 +197,7 @@ class ReviewServiceImplTest {
 
         assertTrue(result.getSuccess());
         verify(reviewMapper).restoreReview(any(Review.class));
+        verifyNoInteractions(publishDispatchService);
     }
 
     @Test
@@ -205,13 +207,54 @@ class ReviewServiceImplTest {
         ReviewDTO dto = buildReviewDTO(8, "好电影", "很棒的电影", 0);
 
         when(reviewMapper.selectWithDeleted(1L, 1L)).thenReturn(null);
-        doReturn(true).when(reviewService).save(any(Review.class));
+        doAnswer(invocation -> {
+            invocation.<Review>getArgument(0).setId(99L);
+            return true;
+        }).when(reviewService).save(any(Review.class));
         when(stringRedisTemplate.delete(anyString())).thenReturn(true);
 
         var result = reviewService.publishReview(dto, 1L);
 
         assertTrue(result.getSuccess());
         verify(reviewService).save(any(Review.class));
+        verify(publishDispatchService).enqueue(99L, 1L);
+    }
+
+    @Test
+    void publishReview_counterFailureDoesNotEnqueueNotification() {
+        when(movieService.getById(1L)).thenReturn(buildMovie(1L));
+        doReturn(true).when(reviewService).save(any(Review.class));
+        when(userUpdateChain.update()).thenReturn(false);
+        assertThrows(com.lzh.common.BusinessException.class,
+                () -> reviewService.publishReview(buildReviewDTO(8, "测试", "内容", 0), 1L));
+        verifyNoInteractions(publishDispatchService);
+    }
+
+    @Test
+    void restoreReview_lostStateTransitionDoesNotUpdateCounters() {
+        when(movieService.getById(1L)).thenReturn(buildMovie(1L));
+        Review deleted = buildReview(1L, 1L, 1L, 5);
+        deleted.setStatus(SystemConstants.REVIEW_STATUS_DELETE);
+        when(reviewMapper.selectWithDeleted(1L, 1L)).thenReturn(deleted);
+        when(reviewMapper.restoreReview(any())).thenReturn(false);
+        assertFalse(reviewService.publishReview(buildReviewDTO(8, "测试", "内容", 0), 1L).getSuccess());
+        verify(movieUpdateChain, never()).update();
+        verify(userUpdateChain, never()).update();
+        verifyNoInteractions(publishDispatchService);
+    }
+
+    @Test
+    void detailRejectsHiddenAuthorOrMovieButReturnsNormalReview() {
+        when(reviewQueryChain.one()).thenReturn(buildReview(1L, 1L, 1L, 8));
+        User author = buildUser(1L, "作者"); author.setStatus(0);
+        Movie movie = buildMovie(1L);
+        when(userService.getById(1L)).thenReturn(author);
+        when(movieService.getById(1L)).thenReturn(movie);
+        assertFalse(reviewService.getReviewDetail(1L).getSuccess());
+        author.setStatus(1); movie.setStatus(0);
+        assertFalse(reviewService.getReviewDetail(1L).getSuccess());
+        movie.setStatus(1);
+        assertTrue(reviewService.getReviewDetail(1L).getSuccess());
     }
 
     // ==================== 查询影评 ====================

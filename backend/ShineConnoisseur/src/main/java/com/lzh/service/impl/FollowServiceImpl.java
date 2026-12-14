@@ -1,7 +1,6 @@
 package com.lzh.service.impl;
 
 import cn.hutool.core.bean.BeanUtil;
-import cn.hutool.core.util.RandomUtil;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.lzh.utils.Pagination;
@@ -24,21 +23,16 @@ import com.lzh.utils.UserHolder;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import com.lzh.service.MessageOutboxService;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.time.ZoneId;
 import java.util.*;
-import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 @Slf4j
 @Service
 public class FollowServiceImpl extends ServiceImpl<FollowMapper, UserFollow> implements IFollowService {
 
-    @Resource
-    private StringRedisTemplate stringRedisTemplate;
     @Resource
     private IUserService userService;
     @Resource
@@ -49,87 +43,25 @@ public class FollowServiceImpl extends ServiceImpl<FollowMapper, UserFollow> imp
     private CacheAfterCommitService cacheAfterCommit;
     @Override
     public Result getFollowerList(Integer current) {
-        current = Pagination.current(current);
-        // 1. 获取当前用户ID
-        Long userId = UserHolder.getUser().getId();
-        // 2. 查redis ZSet
-        String key = RedisConstants.FOLLOWER_KEY + userId;
-        Result redisResult = tryGetListFromRedis(key, current);
-        if (redisResult != null) {
-            return redisResult;
-        }
-        // redis没数据
-        // 3. 查数据库重建缓存
-        Page<UserFollow> pageResult = query()
-                .eq("follow_user_id", userId)
-                .orderByDesc("create_time")
-                .orderByDesc("id")
-                .page(new Page<>(current, SystemConstants.MAX_PAGE_SIZE));
-
-        if (pageResult.getTotal() > 0) {
-            // 关联记录较多时使用有上限的数据库分页查询，避免全量重建缓存。
-            if (pageResult.getTotal() <= Pagination.MAX_CURRENT * SystemConstants.MAX_PAGE_SIZE) {
-                // 重建全量缓存
-                List<UserFollow> follows = query()
-                        .eq("follow_user_id", userId)
-                        .orderByDesc("create_time")
-                        .list();
-                for (UserFollow f : follows) {
-                    stringRedisTemplate.opsForZSet().add(key,
-                            f.getUserId().toString(),
-                            f.getCreateTime().atZone(ZoneId.systemDefault()).toInstant().toEpochMilli());
-                }
-                stringRedisTemplate.expire(key, RedisConstants.FOLLOWER_TTL + RandomUtil.randomInt(10), TimeUnit.MINUTES);
-            }
-
-            List<Long> ids = pageResult.getRecords().stream()
-                    .map(UserFollow::getUserId).toList();
-            return Result.ok(new PageResult<>(pageResult.getTotal(), getUserDTOS(ids)));
-        } else {
-            return Result.ok(new PageResult<UserDTO>(0L, Collections.emptyList()));
-        }
+        return relationshipPage(current, true);
     }
+
     @Override
     public Result getFollowingList(Integer current) {
+        return relationshipPage(current, false);
+    }
+
+    /** 关系分页直接读取有索引的数据库，避免完整缓存回填及并列排序不一致。 */
+    private Result relationshipPage(Integer current, boolean followers) {
         current = Pagination.current(current);
-        // 1. 获取当前用户ID
         Long userId = UserHolder.getUser().getId();
-        // 2. 查redis ZSet
-        String key = RedisConstants.FOLLOWING_KEY + userId;
-        Result redisResult = tryGetListFromRedis(key, current);
-        if (redisResult != null) {
-            return redisResult;
-        }
-        // redis没数据
-        // 3. 查数据库重建缓存
-        Page<UserFollow> pageResult = query()
-                .eq("user_id", userId)
-                .orderByDesc("create_time")
-                .orderByDesc("id")
+        Page<UserFollow> page = query()
+                .eq(followers ? "follow_user_id" : "user_id", userId)
+                .orderByDesc("create_time").orderByDesc("id")
                 .page(new Page<>(current, SystemConstants.MAX_PAGE_SIZE));
-
-        if (pageResult.getTotal() > 0) {
-            // 关联记录较多时使用有上限的数据库分页查询，避免全量重建缓存。
-            if (pageResult.getTotal() <= Pagination.MAX_CURRENT * SystemConstants.MAX_PAGE_SIZE) {
-                // 重建全量缓存
-                List<UserFollow> follows = query()
-                        .eq("user_id", userId)
-                        .orderByDesc("create_time")
-                        .list();
-                for (UserFollow f : follows) {
-                    stringRedisTemplate.opsForZSet().add(key,
-                            f.getFollowUserId().toString(),
-                            f.getCreateTime().atZone(ZoneId.systemDefault()).toInstant().toEpochMilli());
-                }
-                stringRedisTemplate.expire(key, RedisConstants.FOLLOWING_TTL + RandomUtil.randomInt(10), TimeUnit.MINUTES);
-            }
-
-            List<Long> ids = pageResult.getRecords().stream()
-                    .map(UserFollow::getFollowUserId).toList();
-            return Result.ok(new PageResult<>(pageResult.getTotal(), getUserDTOS(ids)));
-        } else {
-            return Result.ok(new PageResult<UserDTO>(0L, Collections.emptyList()));
-        }
+        List<Long> ids = page.getRecords().stream()
+                .map(f -> followers ? f.getUserId() : f.getFollowUserId()).toList();
+        return Result.ok(new PageResult<>(page.getTotal(), ids.isEmpty() ? List.of() : getUserDTOS(ids)));
     }
     private List<UserDTO> getUserDTOS(List<Long> ids) {
         List<User> users = userService.listByIds(ids);
@@ -146,28 +78,6 @@ public class FollowServiceImpl extends ServiceImpl<FollowMapper, UserFollow> imp
                 .toList();
         vipIdentityService.enrich(result);
         return result;
-    }
-    private Result tryGetListFromRedis(String key, Integer current) {
-        current = Pagination.current(current);
-        try {
-            Long total = stringRedisTemplate.opsForZSet().size(key);
-            if (total != null && total > 0) {
-                long start = (long) (current - 1) * SystemConstants.MAX_PAGE_SIZE;
-                long end = start + SystemConstants.MAX_PAGE_SIZE - 1;
-                Set<String> idSet = stringRedisTemplate.opsForZSet().reverseRange(key, start, end);
-                if (idSet == null || idSet.isEmpty()) {
-                    return Result.ok(new PageResult<UserDTO>(total, Collections.emptyList()));
-                }
-                List<Long> ids = idSet.stream()
-                        .map(Long::valueOf)
-                        .toList();
-                return Result.ok(new PageResult<>(total, getUserDTOS(ids)));
-            }
-        } catch (Exception e) {
-            // redis格式不兼容，删掉走DB
-            stringRedisTemplate.delete(key);
-        }
-        return null;
     }
     @Transactional
     @Override
@@ -263,36 +173,7 @@ public class FollowServiceImpl extends ServiceImpl<FollowMapper, UserFollow> imp
     }
     @Override
     public Result isFollow(Long id) {
-        // 1. 获取当前登录用户
         Long userId = UserHolder.getUser().getId();
-        // 2. 查redis
-        String key = RedisConstants.FOLLOWING_KEY + userId;
-        Boolean exists = stringRedisTemplate.hasKey(key);
-        if (exists) {
-            try {
-                Double score = stringRedisTemplate.opsForZSet().score(key, id.toString());
-                return Result.ok(score != null);
-            } catch (Exception e) {
-                // redis格式不兼容，删掉走DB
-                stringRedisTemplate.delete(key);
-            }
-        }
-        // 3. redis不存在，查询数据库重建缓存
-        List<UserFollow> follows = query()
-                .eq("user_id", userId)
-                .list();
-
-        Set<Long> followUserIds = follows.stream()
-                .map(UserFollow::getFollowUserId)
-                .collect(Collectors.toSet());
-        if (!follows.isEmpty()) {
-            for (UserFollow f : follows) {
-                stringRedisTemplate.opsForZSet().add(key,
-                        f.getFollowUserId().toString(),
-                        f.getCreateTime().atZone(ZoneId.systemDefault()).toInstant().toEpochMilli());
-            }
-            stringRedisTemplate.expire(key, RedisConstants.FOLLOWING_TTL + RandomUtil.randomInt(10), TimeUnit.MINUTES);
-        }
-        return Result.ok(followUserIds.contains(id));
+        return Result.ok(query().eq("user_id", userId).eq("follow_user_id", id).exists());
     }
 }

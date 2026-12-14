@@ -6,15 +6,18 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Bell, SwitchButton } from '@element-plus/icons-vue'
 import UserAvatar from '../components/UserAvatar.vue'
 import VipBadge from '../components/VipBadge.vue'
+import { startNotificationStream } from '../utils/notification-stream'
 
 const router = useRouter()
 const route = useRoute()
 const userStore = useUserStore()
 
 let pollTimer = null
+let stopStream = null
 
 const navItems = [
   { path: '/', label: '首页' },
+  { path: '/community/following', label: '关注动态' },
   { path: '/movies', label: '电影' },
   { path: '/reviews/search', label: '影评' },
   { path: '/chat', label: 'AI 助手' },
@@ -45,6 +48,8 @@ function refreshHeaderState() {
 }
 
 function stopPolling() {
+  stopStream?.()
+  stopStream = null
   if (pollTimer) {
     clearInterval(pollTimer)
     pollTimer = null
@@ -55,6 +60,9 @@ function startPolling() {
   stopPolling()
   refreshHeaderState()
   pollTimer = setInterval(refreshHeaderState, 30000)
+  stopStream = startNotificationStream(userStore.token, state => {
+    userStore.unreadCount = Number(state.unreadCount) || 0
+  }, () => window.dispatchEvent(new Event('notifications-updated')))
 }
 
 watch(() => userStore.isLoggedIn, (val) => {
@@ -208,5 +216,14 @@ onUnmounted(() => {
 .header-slogan {
   font-size: 13px; font-weight: 300; color: rgba(245,175,25,.4);
   letter-spacing: 2px; white-space: nowrap; font-style: italic;
+}
+
+@media (max-width: 1100px) {
+  .header-inner { height: auto; min-height: 64px; padding: 12px 20px; flex-wrap: wrap; gap: 8px; }
+  .header-left { flex: 1 1 100%; min-width: 0; gap: 16px; }
+  .nav-links { flex: 1; min-width: 0; overflow-x: auto; }
+  .nav-item { flex-shrink: 0; white-space: nowrap; padding: 8px 12px; }
+  .header-right { margin-left: auto; }
+  .header-slogan { display: none; }
 }
 </style>

@@ -50,12 +50,16 @@
 | PUT | `/users/profile` | 修改资料 Body: UpdateProfileDTO | 需 |
 | PUT | `/users/password` | 修改密码 Body: UpdatePasswordDTO | 需 |
 | DELETE | `/users/account` | 注销账号（软删除） | 需 |
+| GET | `/users/me/notification-settings` | 本人发布通知开关，无记录默认开启 | 需 |
+| PUT | `/users/me/notification-settings` | 严格布尔请求体 `{"reviewPublishEnabled":false}`，保存本人设置 | 需 |
 
 **LoginFormDTO**: `phone`, `username`, `code`, `password`  
 **RegisterFormDTO**: `username`, `password`, `code`, `email`, `phone`, `confirmPassword`  
 **ResetPasswordDTO**: `phone`, `code`, `password`, `confirmPassword`  
 **UpdateProfileDTO**: `nickname`, `avatar`, `bio`, `gender` (至少填一项)  
 **UpdatePasswordDTO**: `oldPassword`, `newPassword`
+
+通知设置拒绝缺字段、null、非布尔值及额外字段；已进入分发流程的通知可能继续送达，重新开启不补发已跳过的通知。管理员任务诊断、SSE 事件协议、分页参数和迁移说明见 [社区第二阶段接口与交付文档](../backend/ShineConnoisseur/docs/community-v2-implementation.md)。
 
 **UserInfo 字段**: `id`, `username`, `nickname`, `avatar`, `bio`, `gender`(0/1/2), `reviewCount`, `followingCount`, `followerCount`
 
@@ -137,12 +141,13 @@
 | GET | `/messages/unread/count` | 未读消息数 → Long | 需 |
 | PUT | `/messages/read/{id}` | 标记单条已读 | 需 |
 | PUT | `/messages/read/all` | 全部标记已读 | 需 |
+| GET | `/messages/stream` | SSE 最新消息 ID 与未读数，通过 Authorization 请求头认证 | 需 |
 
-**消息类型**（type 筛选）: 0=关注, 1=点赞影评, 2=评论影评, 3=点赞评论, 4=回复评论
+**消息类型**（type 筛选）: 0=关注, 1=点赞影评, 2=评论影评, 3=点赞评论, 4=回复评论, 5=关注作者首次发布影评
 
 **MessageVO**: `id`, `type`, `fromUser`(UserDTO), `content`, `targetType`, `targetId`, `status`(0=未读), `createTime`
 
-**跳转逻辑**: type=0 → `/users/{fromUserId}`; type=1/2 → `/reviews/{targetId}`; type=3/4 → 先调 `/reviewComments/{targetId}/target` 获取 reviewId → `/reviews/{reviewId}`
+**跳转逻辑**: type=0 → `/users/{fromUserId}`; type=1/2/5 → `/reviews/{targetId}`; type=3/4 → 先调 `/reviewComments/{targetId}/target` 获取 reviewId → `/reviews/{reviewId}`
 
 ---
 
@@ -177,6 +182,9 @@
 | GET | `/admins/comments/list` | 评论列表 `?current=` | 需 |
 | PUT | `/admins/comments/status/{id}` | 封禁/解封评论 | 需 |
 | POST | `/admins/upload/poster` | 上传电影海报 form-data: `file` | 需 |
+| GET | `/admins/community/publish-tasks` | 任务列表，`status` 白名单、`afterId` ID 游标、`limit` 1–100 | 需 |
+| GET | `/admins/community/publish-tasks/{id}` | 分发任务只读详情 | 需 |
+| GET | `/admins/community/dispatch-status` | 待处理、待发送、消费失败摘要与采样时间 | 需 |
 
 **AdminLoginDTO**: `username`, `password`  
 **AdminMovieDTO**: `title`, `originalTitle`, `cover`, `director`, `actors`, `genre`, `region`, `language`, `releaseDate`, `duration`, `summary`  
@@ -217,19 +225,18 @@
 
 ## 接口总览
 
-| 模块 | 数量 | 公开 |
-|------|------|------|
-| 用户 | 12 | 7 个免登（code/login/register/reset） + `/info/{id}` 公开 |
-| 电影 | 6 | 详情/热门/搜索公开；收藏相关需登录 |
-| 影评 | 10 | 详情/列表/热门/搜索/用户影评公开；发布/点赞/修改/删除需登录 |
-| 评论 | 7 | 列表/target 公开；发布/点赞/删除/my 需登录 |
-| 关注 | 4 | 全部需登录 |
-| 消息 | 4 | 全部需登录 |
-| 上传 | 1 | 需登录 |
-| VIP会员 | 2 | 全部需登录 |
-| 支付 | 7 | 5 个用户接口 + 2 个渠道验签回调 |
-| 管理员 | 15 | login 免登 |
-| **合计** | **68** | |
+本文含历史入口与后续增量协议，接口总数及最终路径以运行中的 `/v3/api-docs` 为准。
+
+| 模块 | 认证规则 |
+|------|------|
+| 用户 | code/login/register/reset 及公开资料按既有规则开放，个人接口与通知设置需登录 |
+| 电影、影评、评论 | 公开内容可浏览，个人列表与写入需登录 |
+| 关注、关注动态 | 需用户登录 |
+| 消息、SSE、上传、VIP会员 | 需用户登录 |
+| 支付 | 用户订单接口需登录，渠道回调验签 |
+| 管理员 | login 免登，其余需独立管理员认证 |
+
+`GET /community/following` 需用户登录，首屏不传 cursor，续页原样传回 nextCursor；返回 `data={list,hasMore,nextCursor}`，列表按首次发布时间及 ID 倒序，取关和内容状态变更按读取时过滤。第二阶段完整接口见 [交付文档](../backend/ShineConnoisseur/docs/community-v2-implementation.md)。
 
 
 ## 2026-10-29 分页协议补充

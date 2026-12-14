@@ -1,5 +1,16 @@
 import request from '../utils/request'
 
+export const getNotificationSettings = () => request({ url: '/users/me/notification-settings', method: 'get' })
+export const saveNotificationSettings = data => request({ url: '/users/me/notification-settings', method: 'put', data })
+export const getPublishTasks = params => request({ url: '/admins/community/publish-tasks', method: 'get', params })
+export const getPublishTask = id => request({ url: `/admins/community/publish-tasks/${id}`, method: 'get' })
+export const getDispatchStatus = () => request({ url: '/admins/community/dispatch-status', method: 'get' })
+
+/** 当前登录用户的关注动态，游标由上一页响应提供。 */
+export function getFollowingReviews(cursor) {
+  return request({ url: '/community/following', method: 'get', params: { cursor: cursor || undefined } })
+}
+
 // ========== 用户认证 ==========
 
 /** 发送登录验证码 */

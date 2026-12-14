@@ -6,7 +6,7 @@ CREATE TABLE `message` (
 
                            `from_user_id` BIGINT NOT NULL COMMENT '触发消息的用户id',
 
-                           `type` INT NOT NULL COMMENT '消息类型 0-关注 1-点赞影评 2-评论影评 3-点赞评论 4-回复评论',
+                           `type` INT NOT NULL COMMENT '消息类型 0-关注 1-点赞影评 2-评论影评 3-点赞评论 4-回复评论 5-发布影评',
 
                            `target_type` INT NOT NULL COMMENT '目标类型 0-用户 1-影评 2-评论',
 
