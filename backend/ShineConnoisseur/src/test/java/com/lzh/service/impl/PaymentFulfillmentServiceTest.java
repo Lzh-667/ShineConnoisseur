@@ -34,8 +34,10 @@ class PaymentFulfillmentServiceTest {
     private PaymentOrderMapper paymentOrderMapper;
     @Mock
     private UserVipMapper userVipMapper;
+    @Mock
+    private com.lzh.mapper.PaymentRefundMapper refundMapper;
     @InjectMocks
-    private PaymentFulfillmentService paymentFulfillmentService;
+    private PaymentFulfillmentServiceImpl paymentFulfillmentService;
 
     private PaymentOrder order;
 

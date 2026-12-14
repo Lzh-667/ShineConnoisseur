@@ -1,9 +1,9 @@
 package com.lzh.service.impl;
 
 import cn.hutool.core.bean.BeanUtil;
-import cn.hutool.core.util.RandomUtil;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.lzh.utils.Pagination;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.lzh.common.BusinessException;
 import com.lzh.common.PageResult;
@@ -15,23 +15,18 @@ import com.lzh.po.User;
 import com.lzh.po.UserFollow;
 import com.lzh.service.IFollowService;
 import com.lzh.service.IUserService;
-import com.lzh.utils.MQConstants;
+import com.lzh.service.VipIdentityService;
+import com.lzh.service.CacheAfterCommitService;
 import com.lzh.utils.RedisConstants;
 import com.lzh.utils.SystemConstants;
 import com.lzh.utils.UserHolder;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.amqp.AmqpException;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
-import org.springframework.data.redis.core.StringRedisTemplate;
+import com.lzh.service.MessageOutboxService;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 
-import java.time.ZoneId;
 import java.util.*;
-import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 @Slf4j
@@ -39,84 +34,34 @@ import java.util.stream.Collectors;
 public class FollowServiceImpl extends ServiceImpl<FollowMapper, UserFollow> implements IFollowService {
 
     @Resource
-    private StringRedisTemplate stringRedisTemplate;
-    @Resource
     private IUserService userService;
     @Resource
-    private RabbitTemplate rabbitTemplate;
+    private MessageOutboxService outboxService;
+    @Resource
+    private VipIdentityService vipIdentityService;
+    @Resource
+    private CacheAfterCommitService cacheAfterCommit;
     @Override
     public Result getFollowerList(Integer current) {
-        // 1. 获取当前用户ID
-        Long userId = UserHolder.getUser().getId();
-        // 2. 查redis ZSet
-        String key = RedisConstants.FOLLOWER_KEY + userId;
-        Result redisResult = tryGetListFromRedis(key, current);
-        if (redisResult != null) {
-            return redisResult;
-        }
-        // redis没数据
-        // 3. 查数据库重建缓存
-        Page<UserFollow> pageResult = query()
-                .eq("follow_user_id", userId)
-                .orderByDesc("create_time")
-                .page(new Page<>(current, SystemConstants.MAX_PAGE_SIZE));
-
-        if (pageResult.getTotal() > 0) {
-            // 重建全量缓存
-            List<UserFollow> follows = query()
-                    .eq("follow_user_id", userId)
-                    .orderByDesc("create_time")
-                    .list();
-            for (UserFollow f : follows) {
-                stringRedisTemplate.opsForZSet().add(key,
-                        f.getUserId().toString(),
-                        f.getCreateTime().atZone(ZoneId.systemDefault()).toInstant().toEpochMilli());
-            }
-            stringRedisTemplate.expire(key, RedisConstants.FOLLOWER_TTL + RandomUtil.randomInt(10), TimeUnit.MINUTES);
-
-            List<Long> ids = pageResult.getRecords().stream()
-                    .map(UserFollow::getUserId).toList();
-            return Result.ok(new PageResult<>(pageResult.getTotal(), getUserDTOS(ids)));
-        } else {
-            return Result.ok(new PageResult<UserDTO>(0L, Collections.emptyList()));
-        }
+        return relationshipPage(current, true);
     }
+
     @Override
     public Result getFollowingList(Integer current) {
-        // 1. 获取当前用户ID
+        return relationshipPage(current, false);
+    }
+
+    /** 关系分页直接读取有索引的数据库，避免完整缓存回填及并列排序不一致。 */
+    private Result relationshipPage(Integer current, boolean followers) {
+        current = Pagination.current(current);
         Long userId = UserHolder.getUser().getId();
-        // 2. 查redis ZSet
-        String key = RedisConstants.FOLLOWING_KEY + userId;
-        Result redisResult = tryGetListFromRedis(key, current);
-        if (redisResult != null) {
-            return redisResult;
-        }
-        // redis没数据
-        // 3. 查数据库重建缓存
-        Page<UserFollow> pageResult = query()
-                .eq("user_id", userId)
-                .orderByDesc("create_time")
+        Page<UserFollow> page = query()
+                .eq(followers ? "follow_user_id" : "user_id", userId)
+                .orderByDesc("create_time").orderByDesc("id")
                 .page(new Page<>(current, SystemConstants.MAX_PAGE_SIZE));
-
-        if (pageResult.getTotal() > 0) {
-            // 重建全量缓存
-            List<UserFollow> follows = query()
-                    .eq("user_id", userId)
-                    .orderByDesc("create_time")
-                    .list();
-            for (UserFollow f : follows) {
-                stringRedisTemplate.opsForZSet().add(key,
-                        f.getFollowUserId().toString(),
-                        f.getCreateTime().atZone(ZoneId.systemDefault()).toInstant().toEpochMilli());
-            }
-            stringRedisTemplate.expire(key, RedisConstants.FOLLOWING_TTL + RandomUtil.randomInt(10), TimeUnit.MINUTES);
-
-            List<Long> ids = pageResult.getRecords().stream()
-                    .map(UserFollow::getFollowUserId).toList();
-            return Result.ok(new PageResult<>(pageResult.getTotal(), getUserDTOS(ids)));
-        } else {
-            return Result.ok(new PageResult<UserDTO>(0L, Collections.emptyList()));
-        }
+        List<Long> ids = page.getRecords().stream()
+                .map(f -> followers ? f.getUserId() : f.getFollowUserId()).toList();
+        return Result.ok(new PageResult<>(page.getTotal(), ids.isEmpty() ? List.of() : getUserDTOS(ids)));
     }
     private List<UserDTO> getUserDTOS(List<Long> ids) {
         List<User> users = userService.listByIds(ids);
@@ -127,31 +72,12 @@ public class FollowServiceImpl extends ServiceImpl<FollowMapper, UserFollow> imp
                         (existing, replacement) -> existing  // 遇到重复 key，保留第一个
                 ));
 
-        return ids.stream()
+        List<UserDTO> result = ids.stream()
                 .map(map::get)
                 .filter(Objects::nonNull) // 排除关注关系存在，但用户已被删除的脏数据
                 .toList();
-    }
-    private Result tryGetListFromRedis(String key, Integer current) {
-        try {
-            Long total = stringRedisTemplate.opsForZSet().size(key);
-            if (total != null && total > 0) {
-                long start = (long) (current - 1) * SystemConstants.MAX_PAGE_SIZE;
-                long end = start + SystemConstants.MAX_PAGE_SIZE - 1;
-                Set<String> idSet = stringRedisTemplate.opsForZSet().reverseRange(key, start, end);
-                if (idSet == null || idSet.isEmpty()) {
-                    return Result.ok(new PageResult<UserDTO>(0L, Collections.emptyList()));
-                }
-                List<Long> ids = idSet.stream()
-                        .map(Long::valueOf)
-                        .toList();
-                return Result.ok(new PageResult<>(total, getUserDTOS(ids)));
-            }
-        } catch (Exception e) {
-            // redis格式不兼容，删掉走DB
-            stringRedisTemplate.delete(key);
-        }
-        return null;
+        vipIdentityService.enrich(result);
+        return result;
     }
     @Transactional
     @Override
@@ -195,13 +121,7 @@ public class FollowServiceImpl extends ServiceImpl<FollowMapper, UserFollow> imp
                      throw new BusinessException("关注失败");
                 }
                 log.info("关注成功");
-                // 增添缓存
-                long now = System.currentTimeMillis();
-                stringRedisTemplate.opsForZSet().add(RedisConstants.FOLLOWER_KEY + id, userId.toString(), now);
-                stringRedisTemplate.expire(RedisConstants.FOLLOWER_KEY + id, RedisConstants.FOLLOWER_TTL + RandomUtil.randomInt(10), TimeUnit.MINUTES);
-                stringRedisTemplate.opsForZSet().add(RedisConstants.FOLLOWING_KEY + userId, id.toString(), now);
-                stringRedisTemplate.expire(RedisConstants.FOLLOWING_KEY + userId, RedisConstants.FOLLOWING_TTL + RandomUtil.randomInt(10), TimeUnit.MINUTES);
-                // 发送关注消息（事务提交后）
+                // 发送关注消息（与业务同事务写入 Outbox）
                 MessageDTO dto = new MessageDTO();
                 dto.setUserId(id);
                 dto.setFromUserId(userId);
@@ -209,16 +129,11 @@ public class FollowServiceImpl extends ServiceImpl<FollowMapper, UserFollow> imp
                 dto.setTargetType(SystemConstants.MESSAGE_TARGET_USER);
                 dto.setTargetId(userId);
                 dto.setContent("用户" + userService.getById(userId).getNickname() + "关注了你");
-                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                    @Override
-                    public void afterCommit() {
-                        try {
-                            rabbitTemplate.convertAndSend(MQConstants.MESSAGE_EXCHANGE, "message.follow", dto);
-                        } catch (AmqpException e) {
-                            log.error("发送关注消息失败: userId={}, targetUserId={}", userId, id, e);
-                        }
-                    }
-                });
+                outboxService.enqueue(dto, "message.follow");
+                // 提交后删除双方列表缓存，下次读取时从已提交的数据库状态重建。
+                cacheAfterCommit.evict("关注关系变更",
+                        RedisConstants.FOLLOWER_KEY + id,
+                        RedisConstants.FOLLOWING_KEY + userId);
             }
             else{
                 log.info("关注失败");
@@ -245,9 +160,9 @@ public class FollowServiceImpl extends ServiceImpl<FollowMapper, UserFollow> imp
                     throw new BusinessException("取关失败");
                 }
                 log.info("取关成功");
-                // 移除缓存
-                stringRedisTemplate.opsForZSet().remove(RedisConstants.FOLLOWER_KEY + id, userId.toString());
-                stringRedisTemplate.opsForZSet().remove(RedisConstants.FOLLOWING_KEY + userId, id.toString());
+                cacheAfterCommit.evict("关注关系变更",
+                        RedisConstants.FOLLOWER_KEY + id,
+                        RedisConstants.FOLLOWING_KEY + userId);
             }
             else{
                 log.info("取关失败");
@@ -258,36 +173,7 @@ public class FollowServiceImpl extends ServiceImpl<FollowMapper, UserFollow> imp
     }
     @Override
     public Result isFollow(Long id) {
-        // 1. 获取当前登录用户
         Long userId = UserHolder.getUser().getId();
-        // 2. 查redis
-        String key = RedisConstants.FOLLOWING_KEY + userId;
-        Boolean exists = stringRedisTemplate.hasKey(key);
-        if (exists) {
-            try {
-                Double score = stringRedisTemplate.opsForZSet().score(key, id.toString());
-                return Result.ok(score != null);
-            } catch (Exception e) {
-                // redis格式不兼容，删掉走DB
-                stringRedisTemplate.delete(key);
-            }
-        }
-        // 3. redis不存在，查询数据库重建缓存
-        List<UserFollow> follows = query()
-                .eq("user_id", userId)
-                .list();
-
-        Set<Long> followUserIds = follows.stream()
-                .map(UserFollow::getFollowUserId)
-                .collect(Collectors.toSet());
-        if (!follows.isEmpty()) {
-            for (UserFollow f : follows) {
-                stringRedisTemplate.opsForZSet().add(key,
-                        f.getFollowUserId().toString(),
-                        f.getCreateTime().atZone(ZoneId.systemDefault()).toInstant().toEpochMilli());
-            }
-            stringRedisTemplate.expire(key, RedisConstants.FOLLOWING_TTL + RandomUtil.randomInt(10), TimeUnit.MINUTES);
-        }
-        return Result.ok(followUserIds.contains(id));
+        return Result.ok(query().eq("user_id", userId).eq("follow_user_id", id).exists());
     }
 }

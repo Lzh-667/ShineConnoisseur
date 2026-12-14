@@ -72,7 +72,7 @@ class MovieServiceImplTest {
         userHolderMock = mockStatic(UserHolder.class);
         userHolderMock.when(UserHolder::getUser).thenReturn(mockUser);
 
-        // query chain
+        // 查询调用链
         doReturn(movieQueryChain).when(movieService).query();
         when(movieQueryChain.eq(any(), any())).thenReturn(movieQueryChain);
         when(movieQueryChain.like(anyBoolean(), any(), any())).thenReturn(movieQueryChain);
@@ -91,7 +91,7 @@ class MovieServiceImplTest {
         userHolderMock.close();
     }
 
-    // ==================== getMovieInfo ====================
+    // ==================== 获取电影信息 ====================
 
     @Test
     void getMovieInfo_cacheHit_returnsMovie() {
@@ -157,7 +157,7 @@ class MovieServiceImplTest {
         assertEquals("电影不存在", result.getErrorMsg());
     }
 
-    // ==================== searchMovies ====================
+    // ==================== 搜索电影 ====================
 
     @Test
     void searchMovies_allFiltersEmpty_returnsEmptyPage() {
@@ -183,7 +183,7 @@ class MovieServiceImplTest {
         verify(movieQueryChain).like(true, "title", "肖申克");
     }
 
-    // ==================== listHotMovies ====================
+    // ==================== 查询热门电影 ====================
 
     @Test
     void listHotMovies_normal_returnsMovies() {
@@ -211,7 +211,7 @@ class MovieServiceImplTest {
         assertTrue(result.getSuccess());
     }
 
-    // ==================== isFavorite ====================
+    // ==================== 判断是否收藏 ====================
 
     @Test
     void isFavorite_redisHit_isFavorite_returnsTrue() {
@@ -253,7 +253,7 @@ class MovieServiceImplTest {
         assertTrue((Boolean) result.getData());
     }
 
-    // ==================== favoriteMovie ====================
+    // ==================== 收藏与取消收藏 ====================
 
     @Test
     void favoriteMovie_addFavorite_success() {
@@ -301,7 +301,7 @@ class MovieServiceImplTest {
         verify(movieFavoriteService).remove(any(QueryWrapper.class));
     }
 
-    // ==================== listFavoriteMovies ====================
+    // ==================== 查询收藏电影 ====================
 
     @Test
     void listFavoriteMovies_redisHit_returnsMovies() {
@@ -319,7 +319,7 @@ class MovieServiceImplTest {
         assertTrue(result.getSuccess());
     }
 
-    // ==================== helpers ====================
+    // ==================== 辅助方法 ====================
 
     private Movie buildMovie(Long id, String title, Integer status) {
         Movie movie = new Movie();
@@ -333,4 +333,58 @@ class MovieServiceImplTest {
         movie.setRegion("美国");
         return movie;
     }
+
+    @Test
+    void favoriteAndHotEmptyPagePreserveTotal() {
+        when(zSetOperations.size(anyString())).thenReturn(15L);
+        when(zSetOperations.reverseRange(anyString(), anyLong(), anyLong())).thenReturn(Set.of());
+        var favorite = (com.lzh.common.PageResult<?>) movieService.listFavoriteMovies(3).getData();
+        var hot = (com.lzh.common.PageResult<?>) movieService.listHotMovies(3).getData();
+        assertEquals(15L, favorite.getTotal());
+        assertEquals(15L, hot.getTotal());
+        assertTrue(favorite.getRecords().isEmpty());
+        assertTrue(hot.getRecords().isEmpty());
+        movieService.listHotMovies(-1);
+        verify(zSetOperations).reverseRange(RedisConstants.HOT_MOVIE_KEY, 0, 9);
+    }
+
+    @Test
+    void searchEmptyPagePreservesEsTotal() {
+        org.springframework.data.elasticsearch.core.SearchHits<com.lzh.document.MovieDocument> hits = mock(org.springframework.data.elasticsearch.core.SearchHits.class);
+        when(hits.getSearchHits()).thenReturn(List.of());
+        when(hits.getTotalHits()).thenReturn(15L);
+        when(elasticsearchOperations.search(any(NativeQuery.class), eq(com.lzh.document.MovieDocument.class))).thenAnswer(call -> {
+            NativeQuery query = call.getArgument(0);
+            assertEquals(20, query.getPageable().getOffset());
+            assertEquals(10, query.getPageable().getPageSize());
+            assertEquals(Boolean.TRUE, query.getTrackTotalHits());
+            return hits;
+        });
+        var data = (com.lzh.common.PageResult<?>) movieService.searchMovies("test", 3, null, null).getData();
+        assertEquals(15L, data.getTotal());
+    }
+
+
+    @Test
+    void deepMovieSearchAndWindowFailureNeverFallBackToDatabase() {
+        assertThrows(com.lzh.common.BusinessException.class, () -> movieService.searchMovies("test", 101, null, null));
+        verifyNoInteractions(elasticsearchOperations);
+        when(elasticsearchOperations.search(any(NativeQuery.class), eq(com.lzh.document.MovieDocument.class)))
+                .thenThrow(new RuntimeException("Result window is too large"));
+        assertThrows(com.lzh.common.BusinessException.class, () -> movieService.searchMovies("test", 1, null, null));
+        verify(movieQueryChain, never()).page(any(Page.class));
+    }
+
+    @Test
+    void largeFavoriteSetDoesNotTriggerFullCacheRebuild() {
+        when(zSetOperations.size(anyString())).thenReturn(0L);
+        Page<MovieFavorite> page = new Page<>(1, 10);
+        page.setTotal(1001);
+        page.setRecords(List.of());
+        when(favoriteQueryChain.page(any(Page.class))).thenReturn(page);
+        doReturn(List.of()).when(movieService).listByIds(anyList());
+        movieService.listFavoriteMovies(1);
+        verify(favoriteQueryChain, never()).list();
+    }
+
 }

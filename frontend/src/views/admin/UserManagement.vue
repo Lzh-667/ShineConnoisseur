@@ -96,11 +96,12 @@ onMounted(load)
             </template>
           </el-table-column>
         </el-table>
-        <el-pagination
+        <p v-if="total > 1000" class="pagination-limit">仅展示前 1000 条结果，请缩小筛选范围。</p>
+      <el-pagination
           v-if="total > pageSize"
           class="pager"
           background layout="prev, pager, next"
-          :total="total" :page-size="pageSize"
+          :total="Math.min(total, 1000)" :page-size="pageSize"
           :current-page="current" @current-change="onPageChange"
         />
       </div>
@@ -148,7 +149,7 @@ onMounted(load)
 .user-name { font-size: 14px; color: rgba(255,255,255,.8); }
 .user-sub { font-size: 12px; color: rgba(255,255,255,.35); }
 
-/* ---- Detail dialog ---- */
+/* ---- 详情弹窗 ---- */
 .user-detail { padding: 4px 0; }
 .detail-header { display: flex; align-items: center; gap: 16px; margin-bottom: 28px; }
 .detail-header h3 { margin: 0 0 4px; font-size: 18px; color: rgba(255,255,255,.85); }

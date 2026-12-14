@@ -7,16 +7,23 @@ services:
     ports:
       - "${MYSQL_PORT:-3306}:3306"
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
-      MYSQL_DATABASE: ${MYSQL_DATABASE}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-shineconnoisseur}
+      MYSQL_USER: ${MYSQL_USER:?Set MYSQL_USER in .env}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}
       TZ: ${TZ:-Asia/Shanghai}
     volumes:
       - mysql-data:/var/lib/mysql
       - ./docker/mysql/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./docker/mysql/02-payment-refund.sql:/docker-entrypoint-initdb.d/02-payment-refund.sql:ro
+      - ./docker/mysql/03-pagination-indexes.sql:/docker-entrypoint-initdb.d/03-pagination-indexes.sql:ro
+      - ./docker/mysql/04-community.sql:/docker-entrypoint-initdb.d/04-community.sql:ro
+      - ./docker/mysql/05-community-v2.sql:/docker-entrypoint-initdb.d/05-community-v2.sql:ro
+      - ./backend/ShineConnoisseur/src/main/resources/db/migrate_index_optimization.sql:/docker-entrypoint-initdb.d/04-index-optimization.sql:ro
     networks:
       - shine-network
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${MYSQL_ROOT_PASSWORD}"]
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -u root -p$$MYSQL_ROOT_PASSWORD --silent"]
       interval: 15s
       timeout: 5s
       retries: 10
@@ -32,19 +39,21 @@ services:
     restart: unless-stopped
     ports:
       - "${REDIS_PORT:-6379}:6379"
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
     volumes:
       - redis-data:/data
     networks:
       - shine-network
     healthcheck:
-      test: ["CMD", "redis-cli", "--raw", "incr", "ping"]
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep PONG"]
       interval: 15s
       timeout: 5s
       retries: 10
       start_period: 10s
     command:
       - redis-server
-      - --requirepass ${REDIS_PASSWORD}
+      - --requirepass ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
       - --appendonly yes
       - --appendfsync everysec
 
@@ -56,9 +65,9 @@ services:
       - "${RABBITMQ_PORT:-5672}:5672"
       - "${RABBITMQ_MGMT_PORT:-15672}:15672"
     environment:
-      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER}
-      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS}
-      RABBITMQ_DEFAULT_VHOST: ${RABBITMQ_DEFAULT_VHOST}
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:?Set RABBITMQ_DEFAULT_USER in .env}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:?Set RABBITMQ_DEFAULT_PASS in .env}
+      RABBITMQ_DEFAULT_VHOST: ${RABBITMQ_DEFAULT_VHOST:-/shine}
     volumes:
       - rabbitmq-data:/var/lib/rabbitmq
     networks:
@@ -103,10 +112,71 @@ services:
       retries: 10
       start_period: 60s
 
+  agent:
+    profiles: ["ai"]
+    build:
+      context: ./agent
+      dockerfile: Dockerfile
+    container_name: shineconnoisseur-agent
+    restart: unless-stopped
+    ports:
+      - "${AGENT_PORT:-8001}:8001"
+    environment:
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com/v1}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-v4-pro}
+      DEEPSEEK_REASONER_MODEL: ${DEEPSEEK_REASONER_MODEL:-deepseek-v4-flash}
+      DEEPSEEK_INPUT_PRICE: ${DEEPSEEK_INPUT_PRICE:-0}
+      DEEPSEEK_OUTPUT_PRICE: ${DEEPSEEK_OUTPUT_PRICE:-0}
+      SILICONFLOW_API_KEY: ${SILICONFLOW_API_KEY:-}
+      SILICONFLOW_BASE_URL: ${SILICONFLOW_BASE_URL:-https://api.siliconflow.cn/v1}
+      SILICONFLOW_EMBEDDING_MODEL: ${SILICONFLOW_EMBEDDING_MODEL:-BAAI/bge-m3}
+      EMBEDDING_DIM: ${EMBEDDING_DIM:-1024}
+      MYSQL_HOST: mysql
+      MYSQL_PORT: "3306"
+      MYSQL_USER: ${MYSQL_USER:?Set MYSQL_USER in .env}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-shineconnoisseur}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+      REDIS_DB: ${AGENT_REDIS_DB:-0}
+      ES_URL: http://elasticsearch:9200
+      BACKEND_URL: http://backend:8080
+      AGENT_HOST: 0.0.0.0
+      AGENT_PORT: "8001"
+      AGENT_CHECKPOINT: ${AGENT_CHECKPOINT:-sqlite}
+      CHAT_RATE_LIMIT: ${CHAT_RATE_LIMIT:-10}
+      AGENT_COOKIE_SECURE: ${AGENT_COOKIE_SECURE:-false}
+      ADMIN_TOOL_INVOKE_ENABLED: ${ADMIN_TOOL_INVOKE_ENABLED:-false}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - agent-data:/app/data
+    networks:
+      - shine-network
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+      backend:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/docs', timeout=5)"]
+      interval: 20s
+      timeout: 8s
+      retries: 5
+      start_period: 60s
+
   backend:
     build:
       context: ./backend/ShineConnoisseur
       dockerfile: Dockerfile
+      args:
+        JAVA_BUILD_IMAGE: ${JAVA_BUILD_IMAGE:-maven:3.9-eclipse-temurin-21}
+        JAVA_RUNTIME_IMAGE: ${JAVA_RUNTIME_IMAGE:-eclipse-temurin:21-jre-alpine}
     container_name: shineconnoisseur-backend
     restart: unless-stopped
     ports:
@@ -114,23 +184,41 @@ services:
     environment:
       MYSQL_HOST: shineconnoisseur-mysql
       MYSQL_PORT: "3306"
-      MYSQL_USER: ${MYSQL_USER:-root}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-123456}
+      MYSQL_USER: ${MYSQL_USER:?Set MYSQL_USER in .env}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}
       RABBITMQ_HOST: shineconnoisseur-rabbitmq
       RABBITMQ_PORT: "5672"
       RABBITMQ_VHOST: ${RABBITMQ_DEFAULT_VHOST:-/shine}
-      RABBITMQ_USER: ${RABBITMQ_DEFAULT_USER:-lzh}
-      RABBITMQ_PASSWORD: ${RABBITMQ_DEFAULT_PASS:-123}
+      RABBITMQ_USER: ${RABBITMQ_DEFAULT_USER:?Set RABBITMQ_DEFAULT_USER in .env}
+      RABBITMQ_PASSWORD: ${RABBITMQ_DEFAULT_PASS:?Set RABBITMQ_DEFAULT_PASS in .env}
       REDIS_HOST: shineconnoisseur-redis
       REDIS_PORT: "6379"
-      REDIS_PASSWORD: ${REDIS_PASSWORD:-123456}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
       ES_HOST: shineconnoisseur-es
       ES_PORT: "9200"
       FILE_BASE_PATH: /app/uploads/
+      COMMUNITY_PUBLISH_ENABLED: ${COMMUNITY_PUBLISH_ENABLED:-true}
+      ALIPAY_APP_ID: ${ALIPAY_APP_ID:-}
+      ALIPAY_SELLER_ID: ${ALIPAY_SELLER_ID:-}
+      ALIPAY_APP_PRIVATE_KEY: ${ALIPAY_APP_PRIVATE_KEY:-}
+      ALIPAY_PUBLIC_KEY: ${ALIPAY_PUBLIC_KEY:-}
+      ALIPAY_NOTIFY_URL: ${ALIPAY_NOTIFY_URL:-}
+      ALIPAY_RETURN_URL: ${ALIPAY_RETURN_URL:-}
+      WECHAT_APP_ID: ${WECHAT_APP_ID:-}
+      WECHAT_MERCHANT_ID: ${WECHAT_MERCHANT_ID:-}
+      WECHAT_PRIVATE_KEY_PATH: ${WECHAT_PRIVATE_KEY_PATH:-/run/secrets/wechat/apiclient_key.pem}
+      WECHAT_MERCHANT_SERIAL_NUMBER: ${WECHAT_MERCHANT_SERIAL_NUMBER:-}
+      WECHAT_API_V3_KEY: ${WECHAT_API_V3_KEY:-}
+      WECHAT_NOTIFY_URL: ${WECHAT_NOTIFY_URL:-}
+      # 本地默认没有支付平台证书，关闭主动对账以避免无意义的周期性错误；
+      # 配置真实支付凭据后显式设为 true。
+      PAYMENT_RECONCILIATION_ENABLED: ${PAYMENT_RECONCILIATION_ENABLED:-true}
+      PAYMENT_EXPIRATION_ENABLED: ${PAYMENT_EXPIRATION_ENABLED:-true}
       TZ: ${TZ:-Asia/Shanghai}
       JAVA_OPTS: ${JAVA_OPTS:--Xms512m -Xmx512m}
     volumes:
       - uploads-data:/app/uploads
+      - ./secrets:/run/secrets:ro
     networks:
       - shine-network
     depends_on:
@@ -147,6 +235,9 @@ services:
     build:
       context: ./frontend
       dockerfile: Dockerfile
+      args:
+        NODE_BUILD_IMAGE: ${NODE_BUILD_IMAGE:-node:22-alpine}
+        WEB_RUNTIME_IMAGE: ${WEB_RUNTIME_IMAGE:-nginx:1.27-alpine}
     container_name: shineconnoisseur-frontend
     restart: unless-stopped
     ports:
@@ -156,7 +247,8 @@ services:
     networks:
       - shine-network
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
 
 volumes:
   mysql-data:
@@ -169,6 +261,8 @@ volumes:
     name: shineconnoisseur_es_data
   uploads-data:
     name: shineconnoisseur_uploads
+  agent-data:
+    name: shineconnoisseur_agent_data
 
 networks:
   shine-network:

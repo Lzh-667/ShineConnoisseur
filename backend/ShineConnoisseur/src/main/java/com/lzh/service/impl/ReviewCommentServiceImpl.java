@@ -3,6 +3,8 @@ package com.lzh.service.impl;
 import cn.hutool.core.util.RandomUtil;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.lzh.utils.Pagination;
+import com.lzh.utils.SeekCursor;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.lzh.common.BusinessException;
 import com.lzh.common.Result;
@@ -19,7 +21,8 @@ import com.lzh.service.ILikeRecordService;
 import com.lzh.service.IReviewCommentService;
 import com.lzh.service.IReviewService;
 import com.lzh.service.IUserService;
-import com.lzh.utils.MQConstants;
+import com.lzh.service.VipIdentityService;
+import com.lzh.service.CacheAfterCommitService;
 import com.lzh.utils.RedisConstants;
 import com.lzh.utils.SystemConstants;
 import com.lzh.utils.UserHolder;
@@ -28,13 +31,11 @@ import com.lzh.vo.LikeVO;
 import com.lzh.vo.ReviewCommentVO;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import com.lzh.service.MessageOutboxService;
 import org.springframework.beans.BeanUtils;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.util.*;
 import java.util.concurrent.TimeUnit;
@@ -54,7 +55,11 @@ public class ReviewCommentServiceImpl extends ServiceImpl<ReviewCommentMapper, R
     @Resource
     private StringRedisTemplate stringRedisTemplate;
     @Resource
-    private RabbitTemplate rabbitTemplate;
+    private MessageOutboxService outboxService;
+    @Resource
+    private VipIdentityService vipIdentityService;
+    @Resource
+    private CacheAfterCommitService cacheAfterCommit;
 
     @Transactional
     @Override
@@ -107,7 +112,7 @@ public class ReviewCommentServiceImpl extends ServiceImpl<ReviewCommentMapper, R
                 targetUserId = reviewCommentDTO.getReplyUserId();
             }
             if(!Objects.equals(targetUserId, userId)){
-                // 发送评论消息（事务提交后）
+                // 发送评论消息（与业务同事务写入 Outbox）
                 Long commentId = reviewComment.getId();
                 int msgType = reviewCommentDTO.getReplyUserId() == 0 ? SystemConstants.MESSAGE_TYPE_COMMENT : SystemConstants.MESSAGE_TYPE_REPLY_COMMENT;
                 MessageDTO dto = new MessageDTO();
@@ -119,16 +124,7 @@ public class ReviewCommentServiceImpl extends ServiceImpl<ReviewCommentMapper, R
                 dto.setContent(reviewCommentDTO.getReplyUserId() == 0 ?
                         "用户" + userService.getById(userId).getNickname() + "评论了你的影评" :
                         "用户" + userService.getById(userId).getNickname() + "回复了你的评论");
-                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                    @Override
-                    public void afterCommit() {
-                        try {
-                            rabbitTemplate.convertAndSend(MQConstants.MESSAGE_EXCHANGE, "message.comment", dto);
-                        } catch (Exception e) {
-                            log.error("发送评论消息失败: userId={}, commentId={}", userId, commentId, e);
-                        }
-                    }
-                });
+                outboxService.enqueue(dto, "message.comment");
             }
         }
         else{
@@ -140,6 +136,16 @@ public class ReviewCommentServiceImpl extends ServiceImpl<ReviewCommentMapper, R
 
     @Override
     public Result listRootReviewComment(Long reviewId, Integer current) {
+        return listRootReviewCommentPage(reviewId, current, null, false);
+    }
+
+    @Override
+    public Result listRootReviewCommentCursor(Long reviewId, String cursor) {
+        return listRootReviewCommentPage(reviewId, 1, cursor, true);
+    }
+
+    private Result listRootReviewCommentPage(Long reviewId, Integer current, String cursor, boolean seek) {
+        current = Pagination.current(current);
         Review review = reviewService.getById(reviewId);
         if(review == null|| !Objects.equals(review.getStatus(), SystemConstants.REVIEW_STATUS_NORMAL)){
             return Result.fail("评论不存在");
@@ -148,13 +154,18 @@ public class ReviewCommentServiceImpl extends ServiceImpl<ReviewCommentMapper, R
         Long userId = UserHolder.getUser().getId();
         // 2. 查询一级评论（多查一条判断是否有下一页）
         int size = SystemConstants.MAX_PAGE_SIZE;
-        Page<ReviewComment> page = query()
+        var pageQuery = query()
                 .eq("review_id",reviewId)
                 .eq("reply_user_id",0)
                 .eq("status",SystemConstants.COMMENT_STATUS_NORMAL)
                 .orderByDesc("like_count")
                 .orderByDesc("create_time")
-                .page(new Page<>(current, size + 1));
+                .orderByDesc("id");
+        String scope = "root:" + reviewId;
+        if (seek && cursor != null && !cursor.isBlank()) {
+            pageQuery.and(w -> SeekCursor.apply(w, cursor, scope, "like_count", "create_time", "id"));
+        }
+        Page<ReviewComment> page = pageQuery.page(Pagination.lookahead(current));
         List<ReviewComment> rcList = page.getRecords();
         if(rcList.isEmpty()){
             return Result.ok(new ScrollResult<>(Collections.emptyList(), false));
@@ -183,6 +194,7 @@ public class ReviewCommentServiceImpl extends ServiceImpl<ReviewCommentMapper, R
         }
         // 5. 查询用户
         Map<Long, User> userMap = getUserMap(rcList);
+        Set<Long> vipUserIds = vipIdentityService.activeUserIds(userMap.keySet());
         // 6. 包装为VO
         List<ReviewCommentVO> rcListVO = rcList.stream()
                 .map(
@@ -192,6 +204,7 @@ public class ReviewCommentServiceImpl extends ServiceImpl<ReviewCommentMapper, R
 
                     UserDTO authorDTO = new UserDTO();
                     BeanUtils.copyProperties(userMap.get(rc.getUserId()), authorDTO);
+                    authorDTO.setVip(vipUserIds.contains(rc.getUserId()));
                     rcVO.setAuthor(authorDTO);
 
                     rcVO.setReplyUser(null);
@@ -208,11 +221,24 @@ public class ReviewCommentServiceImpl extends ServiceImpl<ReviewCommentMapper, R
                 }).toList();
 
         // 7. 封装并返回
-        return Result.ok(new ScrollResult<>(rcListVO, hasMore));
+        ReviewComment last = rcList.getLast();
+        hasMore = hasMore && (seek || current < Pagination.MAX_CURRENT);
+        String nextCursor = seek && hasMore ? SeekCursor.encode(scope, last.getLikeCount(), last.getCreateTime(), last.getId()) : null;
+        return Result.ok(new ScrollResult<>(rcListVO, hasMore, nextCursor));
     }
 
     @Override
     public Result listChildReviewComment(Long rootId, Integer current) {
+        return listChildReviewCommentPage(rootId, current, null, false);
+    }
+
+    @Override
+    public Result listChildReviewCommentCursor(Long rootId, String cursor) {
+        return listChildReviewCommentPage(rootId, 1, cursor, true);
+    }
+
+    private Result listChildReviewCommentPage(Long rootId, Integer current, String cursor, boolean seek) {
+        current = Pagination.current(current);
         ReviewComment rootComment = getById(rootId);
         if(rootComment == null|| !Objects.equals(rootComment.getStatus(), SystemConstants.COMMENT_STATUS_NORMAL)){
             return Result.fail("评论不存在");
@@ -221,12 +247,17 @@ public class ReviewCommentServiceImpl extends ServiceImpl<ReviewCommentMapper, R
         Long userId = UserHolder.getUser().getId();
         // 2. 查询子评论（多查一条判断是否有下一页）
         int size = SystemConstants.MAX_PAGE_SIZE;
-        Page<ReviewComment> page = query()
+        var pageQuery = query()
                 .eq("root_id",rootId)
                 .ne("reply_user_id",0)
                 .eq("status",SystemConstants.COMMENT_STATUS_NORMAL)
                 .orderByDesc("create_time")
-                .page(new Page<>(current, size + 1));
+                .orderByDesc("id");
+        String scope = "children:" + rootId;
+        if (seek && cursor != null && !cursor.isBlank()) {
+            pageQuery.and(w -> SeekCursor.apply(w, cursor, scope, "create_time", "id"));
+        }
+        Page<ReviewComment> page = pageQuery.page(Pagination.lookahead(current));
         List<ReviewComment> rcList = page.getRecords();
         if(rcList.isEmpty()){
             return Result.ok(new ScrollResult<>(Collections.emptyList(), false));
@@ -239,6 +270,9 @@ public class ReviewCommentServiceImpl extends ServiceImpl<ReviewCommentMapper, R
         // 5. 查询用户
         Map<Long, User> userMap = getUserMap(rcList);
         Map<Long, User> replyUserMap = getReplyUserMap(rcList);
+        Set<Long> vipUserIds = vipIdentityService.activeUserIds(
+                java.util.stream.Stream.concat(userMap.keySet().stream(), replyUserMap.keySet().stream()).toList()
+        );
         // 6. 包装为VO
         List<ReviewCommentVO> rcListVO = rcList.stream()
                 .map(
@@ -248,10 +282,12 @@ public class ReviewCommentServiceImpl extends ServiceImpl<ReviewCommentMapper, R
 
                             UserDTO authorDTO = new UserDTO();
                             BeanUtils.copyProperties(userMap.get(rc.getUserId()), authorDTO);
+                            authorDTO.setVip(vipUserIds.contains(rc.getUserId()));
                             rcVO.setAuthor(authorDTO);
 
                             UserDTO replyUserDTO = new UserDTO();
                             BeanUtils.copyProperties(replyUserMap.get(rc.getReplyUserId()), replyUserDTO);
+                            replyUserDTO.setVip(vipUserIds.contains(rc.getReplyUserId()));
                             rcVO.setReplyUser(replyUserDTO);
 
                             rcVO.setCanEditAndDelete(rc.getUserId().equals(userId));
@@ -264,7 +300,10 @@ public class ReviewCommentServiceImpl extends ServiceImpl<ReviewCommentMapper, R
                         }
                 ).toList();
         // 7. 封装并返回
-        return Result.ok(new ScrollResult<>(rcListVO, hasMore));
+        ReviewComment last = rcList.getLast();
+        hasMore = hasMore && (seek || current < Pagination.MAX_CURRENT);
+        String nextCursor = seek && hasMore ? SeekCursor.encode(scope, last.getCreateTime(), last.getId()) : null;
+        return Result.ok(new ScrollResult<>(rcListVO, hasMore, nextCursor));
     }
 
     @Transactional
@@ -293,8 +332,7 @@ public class ReviewCommentServiceImpl extends ServiceImpl<ReviewCommentMapper, R
                     throw new BusinessException("取消点赞失败");
                 }
                 log.info("取消点赞成功");
-                // 移除缓存
-                stringRedisTemplate.opsForSet().remove(commentKey, userId.toString());
+                cacheAfterCommit.evict("评论点赞状态变更", commentKey);
             }
             else{
                 log.info("取消点赞失败");
@@ -334,12 +372,9 @@ public class ReviewCommentServiceImpl extends ServiceImpl<ReviewCommentMapper, R
                     throw new BusinessException("点赞失败");
                 }
                 log.info("点赞成功");
-                // 增添缓存
-                stringRedisTemplate.opsForSet().add(commentKey, userId.toString());
-                stringRedisTemplate.expire(commentKey, RedisConstants.LIKE_COMMENT_TTL + RandomUtil.randomInt(10), TimeUnit.MINUTES);
                 ReviewComment reviewComment = getById(reviewCommentId);
                 if (!Objects.equals(reviewComment.getUserId(), userId)) {
-                    // 发送点赞消息（事务提交后）
+                    // 发送点赞消息（与业务同事务写入 Outbox）
                     Long commentUserId = reviewComment.getUserId();
                     MessageDTO dto = new MessageDTO();
                     dto.setUserId(commentUserId);
@@ -348,17 +383,9 @@ public class ReviewCommentServiceImpl extends ServiceImpl<ReviewCommentMapper, R
                     dto.setTargetType(SystemConstants.MESSAGE_TARGET_COMMENT);
                     dto.setTargetId(reviewCommentId);
                     dto.setContent("用户" + userService.getById(userId).getNickname() + "点赞了你的评论");
-                    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                        @Override
-                        public void afterCommit() {
-                            try {
-                                rabbitTemplate.convertAndSend(MQConstants.MESSAGE_EXCHANGE, "message.like.comment", dto);
-                            } catch (Exception e) {
-                                log.error("发送点赞评论消息失败: userId={}, commentId={}", userId, reviewCommentId, e);
-                            }
-                        }
-                    });
+                    outboxService.enqueue(dto, "message.like.comment");
                 }
+                cacheAfterCommit.evict("评论点赞状态变更", commentKey);
             }
             else{
                 log.info("点赞失败");
@@ -396,7 +423,8 @@ public class ReviewCommentServiceImpl extends ServiceImpl<ReviewCommentMapper, R
                         .eq("target_id", reviewCommentId)
                         .eq("target_type", SystemConstants.TARGET_COMMENT)
         );
-        stringRedisTemplate.delete(RedisConstants.LIKE_COMMENT_KEY + reviewCommentId);
+        Set<String> cacheKeys = new HashSet<>();
+        cacheKeys.add(RedisConstants.LIKE_COMMENT_KEY + reviewCommentId);
         int commentCountDelta = 1;
         // 4. 级联删除子评论（只对根评论）
         if (comment.getReplyUserId() == 0) {
@@ -414,17 +442,13 @@ public class ReviewCommentServiceImpl extends ServiceImpl<ReviewCommentMapper, R
                                 .in("target_id", childIds)
                                 .eq("target_type", SystemConstants.TARGET_COMMENT)
                 );
-                childIds.forEach(id ->
-                        stringRedisTemplate.delete(RedisConstants.LIKE_COMMENT_KEY + id)
-                );
+                childIds.forEach(id -> cacheKeys.add(RedisConstants.LIKE_COMMENT_KEY + id));
                 int deleted = getBaseMapper().delete(
                         new QueryWrapper<ReviewComment>()
                                 .in("id", childIds)
                 );
-                if (deleted == 0) {
-                    throw new BusinessException("级联删除子评论失败");
-                }
-                commentCountDelta += children.size();
+                // 子评论可能已被并发删除，只扣减本次实际删除的数量（允许为 0）。
+                commentCountDelta += deleted;
             }
         }
         // 5. 更新影评的评论数
@@ -433,21 +457,37 @@ public class ReviewCommentServiceImpl extends ServiceImpl<ReviewCommentMapper, R
                 .eq("id", comment.getReviewId())
                 .gt("comment_count", commentCountDelta - 1)
                 .update();
+        cacheAfterCommit.evict("删除评论", cacheKeys.toArray(String[]::new));
         log.info("删除成功");
         return Result.ok();
     }
 
     @Override
     public Result myReviewComments(Integer current) {
+        return myReviewCommentsPage(current, null, false);
+    }
+
+    @Override
+    public Result myReviewCommentsCursor(String cursor) {
+        return myReviewCommentsPage(1, cursor, true);
+    }
+
+    private Result myReviewCommentsPage(Integer current, String cursor, boolean seek) {
+        current = Pagination.current(current);
         // 1. 获取当前用户
         Long userId = UserHolder.getUser().getId();
         // 2. 根据用户id查询（多查一条判断是否有下一页）
         int size = SystemConstants.MAX_PAGE_SIZE;
-        Page<ReviewComment> page = query()
+        var pageQuery = query()
                 .eq("user_id",userId)
                 .orderByDesc("create_time")
                 .eq("status", SystemConstants.COMMENT_STATUS_NORMAL)
-                .page(new Page<>(current, size + 1));
+                .orderByDesc("id");
+        String scope = "my-comments:" + userId;
+        if (seek && cursor != null && !cursor.isBlank()) {
+            pageQuery.and(w -> SeekCursor.apply(w, cursor, scope, "create_time", "id"));
+        }
+        Page<ReviewComment> page = pageQuery.page(Pagination.lookahead(current));
 
         List<ReviewComment> rcList = page.getRecords();
         if (rcList.isEmpty()) {
@@ -463,6 +503,10 @@ public class ReviewCommentServiceImpl extends ServiceImpl<ReviewCommentMapper, R
         UserDTO authorDTO = new UserDTO();
         BeanUtils.copyProperties(userService.getById(userId), authorDTO);
         Map<Long, User> replyUserMap = getReplyUserMap(rcList);
+        Set<Long> vipUserIds = vipIdentityService.activeUserIds(
+                java.util.stream.Stream.concat(java.util.stream.Stream.of(userId), replyUserMap.keySet().stream()).toList()
+        );
+        authorDTO.setVip(vipUserIds.contains(userId));
         // 4.1 批量查询根评论的回复数
         Set<Long> myRootIds = rcList.stream()
                 .filter(c -> c.getReplyUserId() == 0)
@@ -493,6 +537,7 @@ public class ReviewCommentServiceImpl extends ServiceImpl<ReviewCommentMapper, R
                     if(comment.getReplyUserId()!=0){
                         UserDTO replyUserDTO = new UserDTO();
                         BeanUtils.copyProperties(replyUserMap.get(comment.getReplyUserId()), replyUserDTO);
+                        replyUserDTO.setVip(vipUserIds.contains(comment.getReplyUserId()));
                         vo.setReplyUser(replyUserDTO);
                         vo.setReplyCount(0L);
                     } else {
@@ -506,7 +551,10 @@ public class ReviewCommentServiceImpl extends ServiceImpl<ReviewCommentMapper, R
                 })
                 .toList();
         // 6. 封装并返回
-        return Result.ok(new ScrollResult<>(rcVOList, hasMore));
+        ReviewComment last = rcList.getLast();
+        hasMore = hasMore && (seek || current < Pagination.MAX_CURRENT);
+        String nextCursor = seek && hasMore ? SeekCursor.encode(scope, last.getCreateTime(), last.getId()) : null;
+        return Result.ok(new ScrollResult<>(rcVOList, hasMore, nextCursor));
     }
 
     @Override

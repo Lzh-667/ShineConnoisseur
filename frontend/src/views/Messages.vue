@@ -4,6 +4,8 @@ import { useRouter } from 'vue-router'
 import { useUserStore } from '../stores/modules/user'
 import { getMessages, markMessageRead, markAllMessagesRead, getCommentTarget } from '../api'
 import { ElMessage } from 'element-plus'
+import UserAvatar from '../components/UserAvatar.vue'
+import VipBadge from '../components/VipBadge.vue'
 
 const router = useRouter()
 const userStore = useUserStore()
@@ -14,7 +16,7 @@ const current = ref(1)
 const total = ref(0)
 const activeType = ref('')
 
-const typeLabels = { 0: '关注', 1: '点赞影评', 2: '评论影评', 3: '点赞评论', 4: '回复评论' }
+const typeLabels = { 0: '关注', 1: '点赞影评', 2: '评论影评', 3: '点赞评论', 4: '回复评论', 5: '影评发布' }
 const types = [
   { value: '', label: '全部' },
   { value: '0', label: '关注' },
@@ -22,6 +24,7 @@ const types = [
   { value: '2', label: '评论影评' },
   { value: '3', label: '点赞评论' },
   { value: '4', label: '回复评论' },
+  { value: '5', label: '影评发布' },
 ]
 
 async function load() {
@@ -42,24 +45,23 @@ async function handleMarkRead(msg) {
     await markMessageRead(msg.id)
     msg.status = 1
     userStore.decreaseUnread(1)
-  } catch { /* already shown */ }
+  } catch { /* 错误已提示 */ }
 }
 
 async function handleMarkAllRead() {
   try {
     await markAllMessagesRead()
-    const unreadBefore = list.value.filter(m => m.status === 0).length
     list.value.forEach(m => m.status = 1)
-    userStore.decreaseUnread(unreadBefore)
+    await userStore.fetchUnreadCount()
     ElMessage.success('已全部标记已读')
-  } catch { /* already shown */ }
+  } catch { /* 错误已提示 */ }
 }
 
 async function handleClick(msg) {
   if (msg.status === 0) handleMarkRead(msg)
   const { type, targetType, targetId, fromUser } = msg
   if (type === 0 || targetType === 0) {
-    router.push(`/users/${fromUser.id}`)
+    if (fromUser?.id) router.push(`/users/${fromUser.id}`)
   } else if (targetType === 1) {
     router.push(`/reviews/${targetId}`)
   } else if (targetType === 2) {
@@ -99,10 +101,10 @@ onMounted(load)
     <template v-else>
       <div class="msg-list">
         <div v-for="msg in list" :key="msg.id" class="msg-item" :class="{ unread: msg.status === 0 }" @click="handleClick(msg)">
-          <el-avatar :size="40" :src="msg.fromUser?.avatar" />
+          <UserAvatar :size="40" :src="msg.fromUser?.avatar" :vip="msg.fromUser?.vip" />
           <div class="msg-body">
             <div class="msg-top">
-              <span class="msg-user">{{ msg.fromUser?.nickname || msg.fromUser?.username }}</span>
+              <span class="identity-line"><span class="msg-user" :class="{ 'vip-name': msg.fromUser?.vip }">{{ msg.fromUser?.nickname || msg.fromUser?.username }}</span><VipBadge v-if="msg.fromUser?.vip" compact /></span>
               <span class="msg-type-tag">{{ typeLabels[msg.type] || msg.type }}</span>
             </div>
             <div class="msg-content">{{ msg.content }}</div>
@@ -111,11 +113,12 @@ onMounted(load)
         </div>
       </div>
 
+      <p v-if="total > 1000" class="pagination-limit">仅展示前 1000 条结果，请缩小筛选范围。</p>
       <el-pagination
         v-if="total > pageSize"
         class="pager"
         background layout="prev, pager, next"
-        :total="total" :page-size="pageSize"
+        :total="Math.min(total, 1000)" :page-size="pageSize"
         :current-page="current" @current-change="onPageChange"
       />
     </template>

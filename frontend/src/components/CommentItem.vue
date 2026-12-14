@@ -4,6 +4,10 @@ import { useRouter, useRoute } from 'vue-router'
 import { useUserStore } from '../stores/modules/user'
 import { getChildComments, publishComment, likeComment, deleteComment } from '../api'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import UserAvatar from './UserAvatar.vue'
+import VipBadge from './VipBadge.vue'
+
+const childCursor = ref(null)
 
 const props = defineProps({
   comment: { type: Object, required: true },
@@ -26,24 +30,28 @@ const childComments = ref([])
 const childLoading = ref(false)
 const childLoaded = ref(false)
 const childHasMore = ref(false)
+const childCurrent = ref(1)
 
 function formatTime(t) { return t ? new Date(t).toLocaleDateString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '' }
 
 async function loadChildren(page = 1) {
+  if (childLoading.value) return
   childLoading.value = true
   try {
-    const res = await getChildComments(props.comment.id, page)
+    const res = await getChildComments(props.comment.id, page === 1 ? null : childCursor.value)
     const list = res.data?.list ?? []
     if (page === 1) childComments.value = list
     else childComments.value.push(...list)
     childHasMore.value = res.data?.hasMore ?? false
+    childCursor.value = res.data?.nextCursor ?? null
     childLoaded.value = true
+    childCurrent.value = page
   } finally { childLoading.value = false }
 }
 
 async function loadMoreChildren() {
   if (childHasMore.value) {
-    const nextPage = Math.ceil((childComments.value.length + 1) / 10)
+    const nextPage = childCurrent.value + 1
     await loadChildren(nextPage)
   }
 }
@@ -112,11 +120,11 @@ function goToUser(id) { router.push(`/users/${id}`) }
 <template>
   <div class="comment-item">
     <div class="comment-main">
-      <el-avatar :size="32" :src="comment.author?.avatar" class="comment-avatar" @click="goToUser(comment.author?.id)" />
+      <UserAvatar :size="32" :src="comment.author?.avatar" :vip="comment.author?.vip" class="comment-avatar" @click="goToUser(comment.author?.id)" />
       <div class="comment-body">
         <div class="comment-top">
-          <span class="comment-author" @click="goToUser(comment.author?.id)">{{ comment.author?.nickname || comment.author?.username }}</span>
-          <span v-if="comment.replyUser" class="reply-target">回复 <span class="link" @click="goToUser(comment.replyUser.id)">@{{ comment.replyUser.nickname || comment.replyUser.username }}</span></span>
+          <span class="identity-line"><span class="comment-author" :class="{ 'vip-name': comment.author?.vip }" @click="goToUser(comment.author?.id)">{{ comment.author?.nickname || comment.author?.username }}</span><VipBadge v-if="comment.author?.vip" compact /></span>
+          <span v-if="comment.replyUser" class="reply-target">回复 <span class="link" :class="{ 'vip-name': comment.replyUser.vip }" @click="goToUser(comment.replyUser.id)">@{{ comment.replyUser.nickname || comment.replyUser.username }}</span> <VipBadge v-if="comment.replyUser.vip" compact /></span>
           <span class="comment-time">{{ formatTime(comment.createTime) }}</span>
         </div>
         <p class="comment-content">{{ comment.content }}</p>

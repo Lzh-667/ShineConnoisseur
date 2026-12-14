@@ -1,11 +1,16 @@
 package com.lzh.service.impl;
 
+import com.lzh.service.PaymentFulfillmentService;
+import com.lzh.service.PaymentOrderStateService;
+import com.lzh.service.PaymentOrderReconciliationService;
+
 import com.lzh.common.BusinessException;
 import com.lzh.mapper.PaymentOrderMapper;
+import com.lzh.mapper.PaymentRefundMapper;
 import com.lzh.po.PaymentOrder;
 import com.lzh.service.AlipayService;
-import com.lzh.service.PaymentOrderQueryResult;
-import com.lzh.service.PaymentRefundResult;
+import com.lzh.dto.PaymentOrderQueryResult;
+import com.lzh.enums.PaymentRefundResult;
 import com.lzh.service.WechatPayService;
 import com.lzh.utils.SystemConstants;
 import lombok.RequiredArgsConstructor;
@@ -21,16 +26,8 @@ import java.util.Objects;
 @Slf4j
 @Service
 @RequiredArgsConstructor
-public class PaymentOrderReconciliationService {
+public class PaymentOrderReconciliationServiceImpl implements PaymentOrderReconciliationService {
 
-    public enum Outcome {
-        FULFILLED,
-        REFUNDED,
-        REMOTE_CLOSED,
-        UNPAID,
-        NOT_FOUND,
-        UNKNOWN
-    }
 
     private static final List<Integer> PENDING_STATUSES = List.of(
             SystemConstants.ORDER_STATUS_PAYING,
@@ -41,12 +38,25 @@ public class PaymentOrderReconciliationService {
     );
 
     private final PaymentOrderMapper paymentOrderMapper;
+    private final PaymentRefundMapper refundMapper;
     private final PaymentFulfillmentService fulfillmentService;
     private final PaymentOrderStateService stateService;
     private final AlipayService alipayService;
     private final WechatPayService wechatPayService;
 
+    @Override
     public Outcome reconcile(PaymentOrder order) {
+        // 用户退款由独立任务处理，不能复用无权益扣回的自动补偿退款路径。
+        var userRefund = refundMapper.findByOrder(order.getId());
+        if (userRefund != null) {
+            return "SUCCESS".equals(userRefund.getStatus()) ? Outcome.REFUNDED : Outcome.UNKNOWN;
+        }
+        if (Objects.equals(order.getStatus(), SystemConstants.ORDER_STATUS_PAID_PENDING)) {
+            if (refundMapper.pendingCount(order.getUserId()) > 0) return Outcome.UNKNOWN;
+            fulfillmentService.fulfill(order.getOrderNo(), order.getPaymentMethod(),
+                    order.getTransactionId(), order.getAmount());
+            return Outcome.FULFILLED;
+        }
         if (Objects.equals(order.getStatus(), SystemConstants.ORDER_STATUS_REFUNDING)) {
             String refundRequestNo = refundRequestNo(order);
             PaymentRefundResult refundStatus = queryRemoteRefund(order, refundRequestNo);

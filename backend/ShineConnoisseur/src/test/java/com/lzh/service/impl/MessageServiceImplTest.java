@@ -4,12 +4,15 @@ import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.extension.conditions.query.QueryChainWrapper;
 import com.baomidou.mybatisplus.extension.conditions.update.LambdaUpdateChainWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.lzh.common.PageResult;
 import com.lzh.dto.UserDTO;
 import com.lzh.po.Message;
 import com.lzh.po.User;
 import com.lzh.service.IUserService;
+import com.lzh.service.VipIdentityService;
 import com.lzh.utils.SystemConstants;
 import com.lzh.utils.UserHolder;
+import com.lzh.vo.MessageVO;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -34,6 +37,7 @@ import static org.mockito.Mockito.*;
 class MessageServiceImplTest {
 
     @Mock private IUserService userService;
+    @Mock private VipIdentityService vipIdentityService;
     @Mock private QueryChainWrapper<Message> messageQueryChain;
     @Mock private LambdaUpdateChainWrapper<Message> lambdaUpdateChain;
 
@@ -49,13 +53,13 @@ class MessageServiceImplTest {
         userHolderMock = mockStatic(UserHolder.class);
         userHolderMock.when(UserHolder::getUser).thenReturn(mockUser);
 
-        // message query chain
+        // 消息查询调用链
         doReturn(messageQueryChain).when(messageService).query();
         when(messageQueryChain.eq(anyBoolean(), anyString(), any())).thenReturn(messageQueryChain);
         when(messageQueryChain.eq(anyString(), any())).thenReturn(messageQueryChain);
         when(messageQueryChain.orderByDesc(anyString())).thenReturn(messageQueryChain);
 
-        // lambda update chain — used by read() and readAll()
+        // Lambda 更新调用链，供 read() 和 readAll() 使用。
         doReturn(lambdaUpdateChain).when(messageService).lambdaUpdate();
         when(lambdaUpdateChain.eq(any(), any())).thenReturn(lambdaUpdateChain);
         when(lambdaUpdateChain.set(any(), any())).thenReturn(lambdaUpdateChain);
@@ -67,7 +71,7 @@ class MessageServiceImplTest {
         userHolderMock.close();
     }
 
-    // ==================== listAll ====================
+    // ==================== 查询全部消息 ====================
 
     @Test
     void listAll_withType_returnsList() {
@@ -118,7 +122,33 @@ class MessageServiceImplTest {
         assertTrue(result.getSuccess());
     }
 
-    // ==================== unreadCount ====================
+    @Test
+    void listAll_missingOneSender_keepsMessagesAndDoesNotThrow() {
+        Message existingSenderMessage = buildMessage(1L, 2L, SystemConstants.MESSAGE_TYPE_FOLLOW);
+        Message missingSenderMessage = buildMessage(2L, 99L, SystemConstants.MESSAGE_TYPE_FOLLOW);
+        Page<Message> page = new Page<>(1, 10);
+        page.setRecords(List.of(existingSenderMessage, missingSenderMessage));
+        page.setTotal(2);
+        when(messageQueryChain.page(any(Page.class))).thenReturn(page);
+
+        User fromUser = new User();
+        fromUser.setId(2L);
+        fromUser.setUsername("existingUser");
+        when(userService.listByIds(anyList())).thenReturn(List.of(fromUser));
+
+        var result = messageService.listAll(1, null);
+
+        assertTrue(result.getSuccess());
+        @SuppressWarnings("unchecked")
+        PageResult<MessageVO> data = (PageResult<MessageVO>) result.getData();
+        assertEquals(2L, data.getTotal());
+        assertEquals(2, data.getRecords().size());
+        assertNotNull(data.getRecords().get(0).getFromUser());
+        assertNull(data.getRecords().get(1).getFromUser());
+        verify(vipIdentityService).enrich(anyList());
+    }
+
+    // ==================== 查询未读数量 ====================
 
     @Test
     void unreadCount_hasUnread_returnsCount() {
@@ -140,7 +170,7 @@ class MessageServiceImplTest {
         assertEquals(0L, result.getData());
     }
 
-    // ==================== read ====================
+    // ==================== 标记单条已读 ====================
 
     @Test
     void read_success_returnsOk() {
@@ -161,7 +191,7 @@ class MessageServiceImplTest {
         assertEquals("消息不存在或无权限", result.getErrorMsg());
     }
 
-    // ==================== readAll ====================
+    // ==================== 标记全部已读 ====================
 
     @Test
     void read_fail_noPermission() {
@@ -173,7 +203,7 @@ class MessageServiceImplTest {
         assertEquals("消息不存在或无权限", result.getErrorMsg());
     }
 
-    // ==================== helpers ====================
+    // ==================== 辅助方法 ====================
 
     private Message buildMessage(Long id, Long fromUserId, int type) {
         Message msg = new Message();
@@ -185,4 +215,22 @@ class MessageServiceImplTest {
         msg.setStatus(SystemConstants.MESSAGE_STATUS_UNREAD);
         return msg;
     }
+
+    @Test
+    void missingAllSendersDoesNotEraseMessagesOrTotal() {
+        Page<Message> page = new Page<>(1, 10);
+        page.setRecords(List.of(buildMessage(1L, 99L, SystemConstants.MESSAGE_TYPE_FOLLOW)));
+        page.setTotal(15);
+        when(messageQueryChain.page(any(Page.class))).thenReturn(page);
+        when(userService.listByIds(anyList())).thenReturn(List.of());
+        var data = (PageResult<MessageVO>) messageService.listAll(1, null).getData();
+        assertEquals(15L, data.getTotal());
+        assertEquals(1, data.getRecords().size());
+        assertNull(data.getRecords().getFirst().getFromUser());
+        page.setRecords(List.of());
+        var empty = (PageResult<?>) messageService.listAll(3, null).getData();
+        assertEquals(15L, empty.getTotal());
+        assertTrue(empty.getRecords().isEmpty());
+    }
+
 }

@@ -1,5 +1,16 @@
 import request from '../utils/request'
 
+export const getNotificationSettings = () => request({ url: '/users/me/notification-settings', method: 'get' })
+export const saveNotificationSettings = data => request({ url: '/users/me/notification-settings', method: 'put', data })
+export const getPublishTasks = params => request({ url: '/admins/community/publish-tasks', method: 'get', params })
+export const getPublishTask = id => request({ url: `/admins/community/publish-tasks/${id}`, method: 'get' })
+export const getDispatchStatus = () => request({ url: '/admins/community/dispatch-status', method: 'get' })
+
+/** 当前登录用户的关注动态，游标由上一页响应提供。 */
+export function getFollowingReviews(cursor) {
+  return request({ url: '/community/following', method: 'get', params: { cursor: cursor || undefined } })
+}
+
 // ========== 用户认证 ==========
 
 /** 发送登录验证码 */
@@ -82,13 +93,13 @@ export function getMovieReviews(movieId, current = 1) {
 }
 
 /** 我的影评 */
-export function getMyReviews(current = 1) {
-  return request({ url: '/reviews/my', method: 'get', params: { current } })
+export function getMyReviews(cursor = null) {
+  return request({ url: '/reviews/scroll/my', method: 'get', params: { cursor } })
 }
 
 /** 某用户的影评 */
-export function getUserReviews(userId, current = 1) {
-  return request({ url: `/reviews/user/${userId}`, method: 'get', params: { current } })
+export function getUserReviews(userId, cursor = null) {
+  return request({ url: `/reviews/scroll/user/${userId}`, method: 'get', params: { cursor } })
 }
 
 /** 影评详情 */
@@ -124,18 +135,18 @@ export function publishComment(reviewId, data) {
 // ========== 评论 ==========
 
 /** 我的评论 */
-export function getMyComments(current = 1) {
-  return request({ url: '/reviewComments/my', method: 'get', params: { current } })
+export function getMyComments(cursor = null) {
+  return request({ url: '/reviewComments/scroll/my', method: 'get', params: { cursor } })
 }
 
 /** 根评论列表 */
-export function getRootComments(reviewId, current = 1) {
-  return request({ url: `/reviewComments/list/root/${reviewId}`, method: 'get', params: { current } })
+export function getRootComments(reviewId, cursor = null) {
+  return request({ url: `/reviewComments/scroll/root/${reviewId}`, method: 'get', params: { cursor } })
 }
 
 /** 子回复列表 */
-export function getChildComments(rootId, current = 1) {
-  return request({ url: `/reviewComments/list/children/${rootId}`, method: 'get', params: { current } })
+export function getChildComments(rootId, cursor = null) {
+  return request({ url: `/reviewComments/scroll/children/${rootId}`, method: 'get', params: { cursor } })
 }
 
 /** 点赞/取消点赞评论 */
@@ -234,6 +245,64 @@ export function toggleFavorite(movieId, isFavorite) {
 /** 收藏电影列表 */
 export function getFavoriteMovies(current = 1) {
   return request({ url: '/movies/favorite', method: 'get', params: { current } })
+}
+
+// ========== VIP 与支付 ==========
+
+/** 查询在售 VIP 套餐 */
+export function getVipProducts() {
+  return request({ url: '/vips/products', method: 'get' })
+}
+
+/** 查询当前用户的 VIP 状态 */
+export function getMyVip() {
+  return request({ url: '/vips/me', method: 'get' })
+}
+
+export function getVipRecommendations() {
+  return request({ url: '/vips/recommendations', method: 'get' })
+}
+
+/** 创建支付订单；同一个 key 重试时由后端返回同一订单 */
+export function createPaymentOrder(productId, paymentMethod, idempotencyKey) {
+  return request({
+    url: '/payments/orders',
+    method: 'post',
+    params: { productId, paymentMethod },
+    headers: { 'Idempotency-Key': idempotencyKey },
+  })
+}
+
+/** 获取支付宝电脑网站支付表单 */
+export function startAlipay(orderNo) {
+  return request({ url: '/payments/alipay', method: 'post', params: { orderNo } })
+}
+
+/** 获取微信 Native 支付二维码内容 */
+export function startWechatPay(orderNo) {
+  return request({ url: '/payments/wechat', method: 'post', params: { orderNo } })
+}
+
+/** 查询支付订单 */
+export function getPaymentOrder(orderNo) {
+  return request({ url: '/payments/show', method: 'get', params: { orderNo } })
+}
+
+/** 取消未支付订单 */
+export function cancelPaymentOrder(orderNo) {
+  return request({ url: '/payments/delete', method: 'delete', params: { orderNo } })
+}
+
+export function getRecentPaymentOrders() {
+  return request({ url: '/payments/orders/recent', method: 'get' })
+}
+
+export function getRefundQuota() {
+  return request({ url: '/payments/refunds/quota', method: 'get' })
+}
+
+export function requestPaymentRefund(orderNo) {
+  return request({ url: `/payments/orders/${encodeURIComponent(orderNo)}/refund`, method: 'post' })
 }
 
 // ========== 文件上传 ==========

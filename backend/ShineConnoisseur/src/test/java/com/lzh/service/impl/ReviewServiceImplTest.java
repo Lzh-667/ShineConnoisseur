@@ -11,11 +11,13 @@ import com.lzh.mapper.ReviewMapper;
 import com.lzh.po.LikeRecord;
 import com.lzh.po.Movie;
 import com.lzh.po.Review;
+import com.lzh.po.ReviewComment;
 import com.lzh.po.User;
 import com.lzh.repository.ReviewSearchRepository;
 import com.lzh.service.ILikeRecordService;
 import com.lzh.service.IMovieService;
 import com.lzh.service.IUserService;
+import com.lzh.service.VipIdentityService;
 import com.lzh.utils.MQConstants;
 import com.lzh.utils.RedisConstants;
 import com.lzh.utils.SystemConstants;
@@ -31,7 +33,8 @@ import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import com.lzh.service.MessageOutboxService;
+import com.lzh.service.CacheAfterCommitService;
 import org.springframework.data.elasticsearch.client.elc.NativeQuery;
 import org.springframework.data.elasticsearch.core.ElasticsearchOperations;
 import org.springframework.data.redis.core.SetOperations;
@@ -58,11 +61,14 @@ class ReviewServiceImplTest {
     @Mock private IMovieService movieService;
     @Mock private IUserService userService;
     @Mock private ILikeRecordService likeRecordService;
-    @Mock private RabbitTemplate rabbitTemplate;
+    @Mock private MessageOutboxService outboxService;
+    @Mock private com.lzh.service.ReviewPublishDispatchService publishDispatchService;
+    @Mock private CacheAfterCommitService cacheAfterCommit;
     @Mock private ReviewCommentMapper reviewCommentMapper;
     @Mock private ReviewMapper reviewMapper;
     @Mock private ElasticsearchOperations elasticsearchOperations;
     @Mock private ReviewSearchRepository reviewSearchRepository;
+    @Mock private VipIdentityService vipIdentityService;
 
     @Mock private QueryChainWrapper<Review> reviewQueryChain;
     @Mock private UpdateChainWrapper<Review> reviewUpdateChain;
@@ -80,6 +86,7 @@ class ReviewServiceImplTest {
     void setUp() {
         when(stringRedisTemplate.opsForSet()).thenReturn(setOperations);
         when(stringRedisTemplate.opsForZSet()).thenReturn(zSetOperations);
+        when(vipIdentityService.activeUserIds(anyCollection())).thenReturn(Collections.emptySet());
 
         mockUser = new UserDTO();
         mockUser.setId(1L);
@@ -87,7 +94,7 @@ class ReviewServiceImplTest {
         userHolderMock = mockStatic(UserHolder.class);
         userHolderMock.when(UserHolder::getUser).thenReturn(mockUser);
 
-        // review query chain
+        // 影评查询调用链
         doReturn(reviewQueryChain).when(reviewService).query();
         when(reviewQueryChain.eq(any(), any())).thenReturn(reviewQueryChain);
         when(reviewQueryChain.in(anyString(), anySet())).thenReturn(reviewQueryChain);
@@ -98,7 +105,7 @@ class ReviewServiceImplTest {
         when(reviewQueryChain.select(anyString())).thenReturn(reviewQueryChain);
         when(reviewQueryChain.one()).thenReturn(null);
 
-        // review update chain
+        // 影评更新调用链
         doReturn(reviewUpdateChain).when(reviewService).update();
         when(reviewUpdateChain.setSql(anyString())).thenReturn(reviewUpdateChain);
         when(reviewUpdateChain.set(anyString(), any())).thenReturn(reviewUpdateChain);
@@ -106,21 +113,21 @@ class ReviewServiceImplTest {
         when(reviewUpdateChain.gt(anyString(), anyInt())).thenReturn(reviewUpdateChain);
         when(reviewUpdateChain.update()).thenReturn(true);
 
-        // movieService.update() chain
+        // 电影服务更新调用链
         when(movieService.update()).thenReturn(movieUpdateChain);
         when(movieUpdateChain.setSql(anyString())).thenReturn(movieUpdateChain);
         when(movieUpdateChain.eq(any(), any())).thenReturn(movieUpdateChain);
         when(movieUpdateChain.gt(anyString(), anyInt())).thenReturn(movieUpdateChain);
         when(movieUpdateChain.update()).thenReturn(true);
 
-        // userService.update() chain
+        // 用户服务更新调用链
         when(userService.update()).thenReturn(userUpdateChain);
         when(userUpdateChain.setSql(anyString())).thenReturn(userUpdateChain);
         when(userUpdateChain.eq(anyString(), any())).thenReturn(userUpdateChain);
         when(userUpdateChain.gt(anyString(), anyInt())).thenReturn(userUpdateChain);
         when(userUpdateChain.update()).thenReturn(true);
 
-        // likeRecordService
+        // 点赞记录服务
         when(likeRecordService.query()).thenReturn(likeRecordQueryChain);
         when(likeRecordQueryChain.eq(anyString(), any())).thenReturn(likeRecordQueryChain);
         when(likeRecordQueryChain.in(anyString(), anySet())).thenReturn(likeRecordQueryChain);
@@ -133,7 +140,7 @@ class ReviewServiceImplTest {
         userHolderMock.close();
     }
 
-    // ==================== publishReview ====================
+    // ==================== 发布影评 ====================
 
     @Test
     void publishReview_movieNotExists_returnsFail() {
@@ -190,6 +197,7 @@ class ReviewServiceImplTest {
 
         assertTrue(result.getSuccess());
         verify(reviewMapper).restoreReview(any(Review.class));
+        verifyNoInteractions(publishDispatchService);
     }
 
     @Test
@@ -199,16 +207,57 @@ class ReviewServiceImplTest {
         ReviewDTO dto = buildReviewDTO(8, "好电影", "很棒的电影", 0);
 
         when(reviewMapper.selectWithDeleted(1L, 1L)).thenReturn(null);
-        doReturn(true).when(reviewService).save(any(Review.class));
+        doAnswer(invocation -> {
+            invocation.<Review>getArgument(0).setId(99L);
+            return true;
+        }).when(reviewService).save(any(Review.class));
         when(stringRedisTemplate.delete(anyString())).thenReturn(true);
 
         var result = reviewService.publishReview(dto, 1L);
 
         assertTrue(result.getSuccess());
         verify(reviewService).save(any(Review.class));
+        verify(publishDispatchService).enqueue(99L, 1L);
     }
 
-    // ==================== listReview ====================
+    @Test
+    void publishReview_counterFailureDoesNotEnqueueNotification() {
+        when(movieService.getById(1L)).thenReturn(buildMovie(1L));
+        doReturn(true).when(reviewService).save(any(Review.class));
+        when(userUpdateChain.update()).thenReturn(false);
+        assertThrows(com.lzh.common.BusinessException.class,
+                () -> reviewService.publishReview(buildReviewDTO(8, "测试", "内容", 0), 1L));
+        verifyNoInteractions(publishDispatchService);
+    }
+
+    @Test
+    void restoreReview_lostStateTransitionDoesNotUpdateCounters() {
+        when(movieService.getById(1L)).thenReturn(buildMovie(1L));
+        Review deleted = buildReview(1L, 1L, 1L, 5);
+        deleted.setStatus(SystemConstants.REVIEW_STATUS_DELETE);
+        when(reviewMapper.selectWithDeleted(1L, 1L)).thenReturn(deleted);
+        when(reviewMapper.restoreReview(any())).thenReturn(false);
+        assertFalse(reviewService.publishReview(buildReviewDTO(8, "测试", "内容", 0), 1L).getSuccess());
+        verify(movieUpdateChain, never()).update();
+        verify(userUpdateChain, never()).update();
+        verifyNoInteractions(publishDispatchService);
+    }
+
+    @Test
+    void detailRejectsHiddenAuthorOrMovieButReturnsNormalReview() {
+        when(reviewQueryChain.one()).thenReturn(buildReview(1L, 1L, 1L, 8));
+        User author = buildUser(1L, "作者"); author.setStatus(0);
+        Movie movie = buildMovie(1L);
+        when(userService.getById(1L)).thenReturn(author);
+        when(movieService.getById(1L)).thenReturn(movie);
+        assertFalse(reviewService.getReviewDetail(1L).getSuccess());
+        author.setStatus(1); movie.setStatus(0);
+        assertFalse(reviewService.getReviewDetail(1L).getSuccess());
+        movie.setStatus(1);
+        assertTrue(reviewService.getReviewDetail(1L).getSuccess());
+    }
+
+    // ==================== 查询影评 ====================
 
     @Test
     void listReview_movieNotFound_returnsFail() {
@@ -234,7 +283,7 @@ class ReviewServiceImplTest {
         assertTrue(result.getSuccess());
     }
 
-    // ==================== likeReview ====================
+    // ==================== 点赞影评 ====================
 
     @Test
     void likeReview_reviewNotFound_returnsFail() {
@@ -255,24 +304,20 @@ class ReviewServiceImplTest {
         when(stringRedisTemplate.hasKey(likeKey)).thenReturn(true);
         when(setOperations.isMember(likeKey, "1")).thenReturn(true);
 
-        var result = reviewService.likeReview(1L); // Liked=true from isLike, so it goes to unlike path...
-        // Actually isLike returns true → goes to unlike path first
+        var result = reviewService.likeReview(1L); // isLike 返回 true，因此进入取消点赞分支。
+        // isLike 返回 true 时会先进入取消点赞分支。
 
-        // should go unlike path but isLike returns true means already liked → go unlike
-        // Wait, if it's liked, it enters the unlike path. That's the toggle behavior.
-        // Let me re-read the code...
+        // 已点赞状态会进入取消点赞分支，这是切换操作的预期行为。
 
-        // The code: Liked = isLike(reviewId, userId); if(Liked) { unlike } else { like }
-        // So if isLike → true → enters unlike path
-        // This is a toggle, not a "already liked" fail
-        // The "不能重复点赞" check is inside the else (like) path
+        // 代码根据 isLike 的结果在取消点赞和点赞两个分支之间切换。
+        // “不能重复点赞”的检查位于点赞分支内部。
     }
 
     @Test
     void likeReview_unlike_success() {
         String likeKey = RedisConstants.LIKE_REVIEW_KEY + 1L;
         when(stringRedisTemplate.hasKey(likeKey)).thenReturn(true);
-        when(setOperations.isMember(likeKey, "1")).thenReturn(true); // isLike=true
+        when(setOperations.isMember(likeKey, "1")).thenReturn(true); // 当前为已点赞状态
         doReturn(true).when(likeRecordService).remove(any(QueryWrapper.class));
         doReturn(buildReviewWithLikeCount(1L, 5)).when(reviewService).getById(1L);
         when(setOperations.remove(likeKey, "1")).thenReturn(1L);
@@ -286,15 +331,15 @@ class ReviewServiceImplTest {
     void likeReview_like_success() {
         String likeKey = RedisConstants.LIKE_REVIEW_KEY + 1L;
         when(stringRedisTemplate.hasKey(likeKey)).thenReturn(false);
-        when(likeRecordQueryChain.list()).thenReturn(Collections.emptyList()); // isLike=false
-        doReturn(true).when(reviewService).exists(any(QueryWrapper.class)); // review exists
-        when(likeRecordQueryChain.exists()).thenReturn(false); // not duplicate
+        when(likeRecordQueryChain.list()).thenReturn(Collections.emptyList()); // 当前为未点赞状态
+        doReturn(true).when(reviewService).exists(any(QueryWrapper.class)); // 影评存在
+        when(likeRecordQueryChain.exists()).thenReturn(false); // 不存在重复记录
         doReturn(true).when(likeRecordService).save(any(LikeRecord.class));
         doReturn(buildReviewWithLikeCount(1L, 5)).when(reviewService).getById(1L);
         when(setOperations.add(anyString(), anyString())).thenReturn(1L);
 
-        // mock the query for sending message — get review author
-        Review reviewForMsg = buildReview(2L, 1L, 1L, 8); // author is userId=2, not current user
+        // 模拟发送消息时查询影评作者。
+        Review reviewForMsg = buildReview(2L, 1L, 1L, 8); // 作者用户为 2，并非当前用户。
         when(reviewQueryChain.select("user_id")).thenReturn(reviewQueryChain);
         when(reviewQueryChain.one()).thenReturn(reviewForMsg);
 
@@ -304,14 +349,14 @@ class ReviewServiceImplTest {
         var result = reviewService.likeReview(1L);
 
         assertTrue(result.getSuccess());
-        verify(rabbitTemplate).convertAndSend(eq(MQConstants.MESSAGE_EXCHANGE), anyString(), any(Object.class));
+        verify(outboxService).enqueue(any(com.lzh.dto.MessageDTO.class), anyString());
     }
 
-    // ==================== updateReview ====================
+    // ==================== 修改影评 ====================
 
     @Test
     void updateReview_notOwner_returnsFail() {
-        Review review = buildReview(2L, 1L, 1L, 8); // userId=2, current user is 1
+        Review review = buildReview(2L, 1L, 1L, 8); // 影评用户为 2，当前用户为 1。
         doReturn(review).when(reviewService).getById(1L);
 
         ReviewDTO dto = buildReviewDTO(9, "改标题", "改内容", 0);
@@ -323,7 +368,7 @@ class ReviewServiceImplTest {
 
     @Test
     void updateReview_success_returnsOk() {
-        Review review = buildReview(1L, 1L, 1L, 8); // userId=1, same as current user
+        Review review = buildReview(1L, 1L, 1L, 8); // 影评用户和当前用户均为 1。
         doReturn(review).when(reviewService).getById(1L);
 
         ReviewDTO dto = buildReviewDTO(9, "改标题", "改内容", 0);
@@ -332,7 +377,39 @@ class ReviewServiceImplTest {
         assertTrue(result.getSuccess());
     }
 
-    // ==================== deleteReview ====================
+    // ==================== 删除影评 ====================
+
+    @Test
+    void deleteReview_commentsAlreadyDeleted_stillSucceedsAndInvalidatesCache() {
+        prepareReviewWithCommentForDeletion();
+        when(reviewCommentMapper.delete(any(QueryWrapper.class))).thenReturn(0);
+
+        assertTrue(reviewService.deleteReview(1L).getSuccess());
+
+        var keys = org.mockito.ArgumentCaptor.forClass(String[].class);
+        verify(cacheAfterCommit).evict(eq("删除影评"), keys.capture());
+        assertTrue(java.util.Arrays.asList(keys.getValue()).contains(RedisConstants.LIKE_COMMENT_KEY + 2L));
+        verify(reviewSearchRepository).deleteById(1L);
+    }
+
+    @Test
+    void deleteReview_commentDeleteDatabaseError_propagates() {
+        prepareReviewWithCommentForDeletion();
+        var error = new org.springframework.dao.DataAccessResourceFailureException("database unavailable");
+        when(reviewCommentMapper.delete(any(QueryWrapper.class))).thenThrow(error);
+
+        assertSame(error, assertThrows(org.springframework.dao.DataAccessException.class,
+                () -> reviewService.deleteReview(1L)));
+        verifyNoInteractions(cacheAfterCommit, reviewSearchRepository);
+    }
+
+    private void prepareReviewWithCommentForDeletion() {
+        doReturn(buildReview(1L, 1L, 1L, 8)).when(reviewService).getById(1L);
+        doReturn(true).when(reviewService).removeById(1L);
+        ReviewComment comment = new ReviewComment();
+        comment.setId(2L);
+        when(reviewCommentMapper.selectList(any(QueryWrapper.class))).thenReturn(List.of(comment));
+    }
 
     @Test
     void deleteReview_notOwner_returnsFail() {
@@ -362,12 +439,12 @@ class ReviewServiceImplTest {
         verify(reviewService).removeById(1L);
     }
 
-    // ==================== hotReviews ====================
+    // ==================== 热门影评 ====================
 
     @Test
     void hotReviews_emptyZSet_returnsEmpty() {
         String key = RedisConstants.HOT_REVIEW_KEY;
-        when(zSetOperations.reverseRange(key, 0, 9)).thenReturn(Collections.emptySet());
+        when(zSetOperations.reverseRange(key, 0, 10)).thenReturn(Collections.emptySet());
 
         var result = reviewService.hotReviews(1);
 
@@ -377,7 +454,7 @@ class ReviewServiceImplTest {
     @Test
     void hotReviews_hasData_returnsList() {
         String key = RedisConstants.HOT_REVIEW_KEY;
-        when(zSetOperations.reverseRange(key, 0, 9)).thenReturn(Set.of("1", "2"));
+        when(zSetOperations.reverseRange(key, 0, 10)).thenReturn(Set.of("1", "2"));
 
         Review r1 = buildReview(1L, 1L, 1L, 8);
         Review r2 = buildReview(2L, 2L, 2L, 7);
@@ -391,7 +468,7 @@ class ReviewServiceImplTest {
         assertTrue(result.getSuccess());
     }
 
-    // ==================== helpers ====================
+    // ==================== 辅助方法 ====================
 
     private ReviewDTO buildReviewDTO(int rating, String title, String content, int spoiler) {
         ReviewDTO dto = new ReviewDTO();
@@ -446,7 +523,7 @@ class ReviewServiceImplTest {
         return user;
     }
 
-    // ==================== searchReviews ====================
+    // ==================== 搜索影评 ====================
 
     @Test
     void searchReviews_emptyKeyword_returnsEmptyPage() {
@@ -465,6 +542,7 @@ class ReviewServiceImplTest {
         page.setRecords(Collections.emptyList());
         page.setTotal(0);
         when(reviewQueryChain.and(any())).thenReturn(reviewQueryChain);
+        when(reviewQueryChain.eq(anyBoolean(), anyString(), any())).thenReturn(reviewQueryChain);
         when(reviewQueryChain.like(anyString(), any())).thenReturn(reviewQueryChain);
         when(reviewQueryChain.page(any(Page.class))).thenReturn(page);
 
@@ -472,4 +550,92 @@ class ReviewServiceImplTest {
 
         assertTrue(result.getSuccess());
     }
+
+    @Test
+    void myReviews_secondPageStartsAtEleventhRecord() {
+        var rows = java.util.stream.LongStream.rangeClosed(1, 21)
+                .mapToObj(id -> buildReview(1L, 1L, id, 8)).toList();
+        when(reviewQueryChain.page(any(Page.class))).thenAnswer(call -> {
+            Page<Review> page = call.getArgument(0);
+            assertEquals(10, page.offset());
+            assertEquals(11, page.getSize());
+            assertFalse(page.searchCount());
+            return page.setRecords(rows.subList(10, 21));
+        });
+        doReturn(List.of(buildUser(1L, "author"))).when(userService).listByIds(anySet());
+        doReturn(List.of(buildMovie(1L))).when(movieService).listByIds(anySet());
+        var data = (com.lzh.common.ScrollResult<com.lzh.vo.ReviewVO>) reviewService.myReviews(2).getData();
+        assertTrue(data.getHasMore());
+        assertEquals(java.util.stream.LongStream.rangeClosed(11, 20).boxed().toList(),
+                data.getList().stream().map(com.lzh.vo.ReviewVO::getId).toList());
+    }
+
+    @Test
+    void searchReviews_secondPageEsRequestUsesTenRowStride() {
+        org.springframework.data.elasticsearch.core.SearchHits<com.lzh.document.ReviewDocument> hits = mock(org.springframework.data.elasticsearch.core.SearchHits.class);
+        when(hits.getSearchHits()).thenReturn(List.of());
+        when(elasticsearchOperations.search(any(NativeQuery.class), eq(com.lzh.document.ReviewDocument.class)))
+                .thenAnswer(call -> {
+                    NativeQuery query = call.getArgument(0);
+                    assertEquals(10, query.getPageable().getOffset());
+                    assertEquals(11, query.getPageable().getPageSize());
+                    assertEquals(2, query.getSortOptions().size());
+                    return hits;
+                });
+        var data = (com.lzh.common.ScrollResult<?>) reviewService.searchReviews("test", 2, null).getData();
+        assertFalse(data.getHasMore());
+    }
+
+    @Test
+    void hotReviews_fullLastPageHasNoMoreAndLookaheadIsNotReturned() {
+        var ids = java.util.stream.LongStream.rangeClosed(1, 11).mapToObj(String::valueOf)
+                .collect(java.util.stream.Collectors.toCollection(java.util.LinkedHashSet::new));
+        when(zSetOperations.reverseRange(RedisConstants.HOT_REVIEW_KEY, 0, 10)).thenReturn(ids);
+        doReturn(List.of()).when(reviewService).listByIds(anyList());
+        var more = (com.lzh.common.ScrollResult<?>) reviewService.hotReviews(0).getData();
+        assertTrue(more.getHasMore());
+        verify(reviewService).listByIds(argThat((java.util.Collection<Long> values) -> values.size() == 10 && !values.contains(11L)));
+        ids.remove("11");
+        var last = (com.lzh.common.ScrollResult<?>) reviewService.hotReviews(1).getData();
+        assertFalse(last.getHasMore());
+        when(zSetOperations.reverseRange(RedisConstants.HOT_REVIEW_KEY, 10, 20)).thenReturn(Set.of());
+        var empty = (com.lzh.common.ScrollResult<?>) reviewService.hotReviews(2).getData();
+        assertFalse(empty.getHasMore());
+        assertTrue(empty.getList().isEmpty());
+    }
+
+
+    @Test
+    void userReviewCursorHasZeroOffsetAndReturnsNextPosition() {
+        var rows = java.util.stream.LongStream.rangeClosed(1, 11)
+                .mapToObj(id -> buildReview(1L, 1L, id, 8)).toList();
+        when(reviewQueryChain.page(any(Page.class))).thenAnswer(call -> {
+            Page<Review> page = call.getArgument(0);
+            assertEquals(0, page.offset());
+            return page.setRecords(rows);
+        });
+        doReturn(List.of(buildUser(1L, "author"))).when(userService).listByIds(anySet());
+        doReturn(List.of(buildMovie(1L))).when(movieService).listByIds(anySet());
+        var data = (com.lzh.common.ScrollResult<?>) reviewService.myReviewsCursor(null).getData();
+        assertEquals(10, data.getList().size());
+        assertTrue(data.getHasMore());
+        assertNotNull(data.getNextCursor());
+        assertFalse(com.lzh.utils.SeekCursor.after(data.getNextCursor(), "user-reviews:1", "like_count", "id").isEmptyOfWhere());
+    }
+
+    @Test
+    void searchDeepPageNeverCallsEsOrDatabase() {
+        assertThrows(com.lzh.common.BusinessException.class, () -> reviewService.searchReviews("test", 101, null));
+        verifyNoInteractions(elasticsearchOperations);
+        verify(reviewQueryChain, never()).page(any(Page.class));
+    }
+
+    @Test
+    void esWindowErrorDoesNotFallBackToMysql() {
+        when(elasticsearchOperations.search(any(NativeQuery.class), eq(com.lzh.document.ReviewDocument.class)))
+                .thenThrow(new RuntimeException("Result window is too large"));
+        assertThrows(com.lzh.common.BusinessException.class, () -> reviewService.searchReviews("test", 1, null));
+        verify(reviewQueryChain, never()).page(any(Page.class));
+    }
+
 }

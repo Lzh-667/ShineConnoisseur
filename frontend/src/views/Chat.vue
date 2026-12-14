@@ -14,7 +14,7 @@ const router = useRouter()
 const userStore = useUserStore()
 
 // ============ 状态 ============
-const messages = ref([]) // { role, content, tools[], sources[], error }
+const messages = ref([]) // 消息结构：角色、正文、工具调用、引用来源和错误信息。
 const currentThreadId = ref(null)
 const input = ref('')
 const streaming = ref(false)
@@ -23,6 +23,7 @@ const abortCtrl = ref(null)
 const sessions = ref([])
 const sessionsLoading = ref(false)
 const sessionsCurrent = ref(1)
+const sessionsCursor = ref(null)
 const sessionsHasMore = ref(false)
 const sidebarOpen = ref(true)
 const messageListEl = ref(null)
@@ -78,14 +79,15 @@ function clearHistory(threadId) {
 
 // ============ 会话列表 ============
 async function loadSessions(page = 1) {
-  if (!userStore.isLoggedIn) return
+  if (!userStore.isLoggedIn || sessionsLoading.value) return
   sessionsLoading.value = true
   try {
-    const res = await listSessions(page)
+    const res = await listSessions(page === 1 ? null : sessionsCursor.value)
     const { list, hasMore } = res.data
     if (page === 1) sessions.value = list ?? []
     else sessions.value.push(...(list ?? []))
     sessionsHasMore.value = hasMore ?? false
+    sessionsCursor.value = res.data.nextCursor ?? null
     sessionsCurrent.value = page
   } catch { /* 拦截器已提示 */ } finally {
     sessionsLoading.value = false
@@ -243,6 +245,7 @@ onMounted(() => {
         <span>新对话</span>
       </button>
 
+      <el-button v-if="isLoggedIn" text :loading="sessionsLoading" @click="loadSessions(1)">刷新会话列表</el-button>
       <div v-if="!isLoggedIn" class="sidebar-guest">
         <p>登录后可在左侧查看会话历史</p>
         <el-button size="small" round @click="router.push('/login')">去登录</el-button>
@@ -554,7 +557,7 @@ onMounted(() => {
 }
 .msg-text { color: var(--text-primary); white-space: pre-wrap; word-break: break-word; }
 
-/* typing 动画 */
+/* 输入中动画 */
 .typing { display: inline-flex; gap: 4px; padding: 4px 0; }
 .typing span {
   width: 6px; height: 6px; border-radius: 50%;
@@ -564,7 +567,7 @@ onMounted(() => {
 .typing span:nth-child(3) { animation-delay: .4s; }
 @keyframes blink { 0%, 80%, 100% { opacity: .2; } 40% { opacity: 1; } }
 
-/* markdown 正文 */
+/* Markdown 正文 */
 .md-body { color: var(--text-primary); word-break: break-word; }
 .md-body :deep(p) { margin: 0 0 10px; }
 .md-body :deep(h1), .md-body :deep(h2), .md-body :deep(h3), .md-body :deep(h4) {

@@ -1,5 +1,7 @@
 # syntax=docker/dockerfile:1
-FROM maven:3.9-eclipse-temurin-21 AS build
+ARG JAVA_BUILD_IMAGE=maven:3.9-eclipse-temurin-21
+ARG JAVA_RUNTIME_IMAGE=eclipse-temurin:21-jre-alpine
+FROM ${JAVA_BUILD_IMAGE} AS build
 WORKDIR /app
 
 COPY pom.xml .
@@ -14,7 +16,7 @@ COPY src src
 RUN --mount=type=cache,target=/root/.m2/repository \
     mvn package -DskipTests -B
 
-FROM eclipse-temurin:21-jre-alpine
+FROM ${JAVA_RUNTIME_IMAGE}
 WORKDIR /app
 
 RUN apk add --no-cache ca-certificates tzdata \
@@ -27,4 +29,6 @@ COPY --from=build /app/target/*.jar app.jar
 
 EXPOSE 8080
 
-ENTRYPOINT ["java", "-jar", "app.jar"]
+HEALTHCHECK --interval=20s --timeout=5s --start-period=60s --retries=5 CMD wget -q -O /dev/null http://127.0.0.1:8080/v3/api-docs || exit 1
+
+ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /app/app.jar"]

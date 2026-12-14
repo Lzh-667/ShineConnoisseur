@@ -7,6 +7,8 @@ import co.elastic.clients.elasticsearch._types.query_dsl.BoolQuery;
 import co.elastic.clients.elasticsearch._types.query_dsl.Query;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.lzh.utils.Pagination;
+import com.lzh.utils.SeekCursor;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.lzh.common.BusinessException;
 import com.lzh.common.PageResult;
@@ -21,7 +23,6 @@ import com.lzh.mapper.ReviewMapper;
 import com.lzh.po.*;
 import com.lzh.repository.ReviewSearchRepository;
 import com.lzh.service.*;
-import com.lzh.utils.MQConstants;
 import com.lzh.utils.RedisConstants;
 import com.lzh.utils.SystemConstants;
 import com.lzh.utils.UserHolder;
@@ -29,17 +30,14 @@ import com.lzh.vo.LikeVO;
 import com.lzh.vo.ReviewVO;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import com.lzh.service.MessageOutboxService;
 import org.springframework.beans.BeanUtils;
-import org.springframework.data.domain.PageRequest;
 import org.springframework.data.elasticsearch.client.elc.NativeQuery;
 import org.springframework.data.elasticsearch.core.ElasticsearchOperations;
 import org.springframework.data.elasticsearch.core.SearchHits;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
@@ -62,7 +60,7 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
     @Resource
     private StringRedisTemplate stringRedisTemplate;
     @Resource
-    private RabbitTemplate rabbitTemplate;
+    private MessageOutboxService outboxService;
     @Resource
     private ReviewCommentMapper reviewCommentMapper;
     @Resource
@@ -71,6 +69,36 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
     private ElasticsearchOperations elasticsearchOperations;
     @Resource
     private ReviewSearchRepository reviewSearchRepository;
+    @Resource
+    private VipIdentityService vipIdentityService;
+    @Resource
+    private CacheAfterCommitService cacheAfterCommit;
+    @Resource
+    private ReviewPublishDispatchService publishDispatchService;
+
+    @Override
+    public Result followingReviews(String cursor) {
+        Long userId = UserHolder.getUser().getId();
+        String scope = "community-following:v1:" + userId;
+        QueryWrapper<Review> filter = new QueryWrapper<Review>()
+                .eq("status", SystemConstants.REVIEW_STATUS_NORMAL)
+                .ne("user_id", userId)
+                .apply("EXISTS (SELECT 1 FROM user_follow f WHERE f.user_id = {0} AND f.follow_user_id = review.user_id)", userId)
+                .apply("EXISTS (SELECT 1 FROM user u WHERE u.id = review.user_id AND u.status = 1)")
+                .apply("EXISTS (SELECT 1 FROM movie m WHERE m.id = review.movie_id AND m.status = 1)");
+        if (cursor != null && !cursor.isBlank()) {
+            filter.and(w -> SeekCursor.apply(w, cursor, scope, "create_time", "id"));
+        }
+        filter.orderByDesc("create_time", "id");
+        List<Review> rows = reviewMapper.selectFollowing(filter, SystemConstants.MAX_PAGE_SIZE + 1);
+        boolean hasMore = rows.size() > SystemConstants.MAX_PAGE_SIZE;
+        List<Review> page = hasMore ? rows.subList(0, SystemConstants.MAX_PAGE_SIZE) : rows;
+        if (page.isEmpty()) return Result.ok(new ScrollResult<>(Collections.emptyList(), false));
+        Review last = page.getLast();
+        String next = hasMore ? SeekCursor.encode(scope, last.getCreateTime(), last.getId()) : null;
+        return Result.ok(new ScrollResult<>(buildReviewVOS(page, userId), hasMore, next));
+    }
+
     @Transactional
     @Override
     public Result publishReview(ReviewDTO reviewDTO,Long movieId) {
@@ -101,19 +129,18 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
                     return Result.fail("恢复影评失败");
                 }
                 // 恢复评分统计
-                movieService.update()
+                boolean movieUpdated = movieService.update()
                         .setSql("rating_sum = rating_sum + " + exist.getRating()
                                 + ", rating_count = rating_count + 1")
                         .eq("id", movieId)
                         .update();
                 // 恢复用户影评数量
-                userService.update()
+                boolean userUpdated = userService.update()
                         .setSql("review_count = review_count + 1")
                         .eq("id", userId)
                         .update();
-                stringRedisTemplate.delete(
-                        RedisConstants.MOVIE_INFO_KEY + movieId
-                );
+                if (!movieUpdated || !userUpdated) throw new BusinessException("恢复影评统计失败");
+                cacheAfterCommit.evict("恢复影评", RedisConstants.MOVIE_INFO_KEY + movieId);
                 syncReviewToES(exist);
                 return Result.ok();
             }
@@ -134,18 +161,21 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
         }
         // 4. 更改各表数据
         // 4.1. 更改movie数据
-        movieService.update()
+        boolean movieUpdated = movieService.update()
                 .setSql("rating_sum = rating_sum + " + review.getRating() +
                         ", rating_count = rating_count + 1")
                 .eq("id",review.getMovieId())
                 .update();
         // 4.2. 更改user数据
-        userService.update()
+        boolean userUpdated = userService.update()
                 .setSql("review_count=review_count+1")
                 .eq("id", userId)
                 .update();
+        if (!movieUpdated || !userUpdated) throw new BusinessException("发布影评统计失败");
+        // 首次发布的分发任务与影评同事务提交，恢复分支不重复登记。
+        publishDispatchService.enqueue(review.getId(), userId);
         // 5.删除缓存
-        stringRedisTemplate.delete(RedisConstants.MOVIE_INFO_KEY + movieId);
+        cacheAfterCommit.evict("发布影评", RedisConstants.MOVIE_INFO_KEY + movieId);
         // 6.同步ES
         syncReviewToES(review);
         return Result.ok();
@@ -153,9 +183,7 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
 
     @Override
     public Result listReview(Long movieId, Integer current) {
-        if(current== null|| current < 1){
-            current = 1;
-        }
+        current = Pagination.current(current);
         // 1. 获取当前用户
         Long userId = UserHolder.getUser().getId();
         // 2. 根据movieId查询movie
@@ -170,11 +198,12 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
                 .eq("status", SystemConstants.REVIEW_STATUS_NORMAL)
                 .orderByDesc("like_count")
                 .orderByDesc("create_time")
+                .orderByDesc("id")
                 .page(new Page<>(current, SystemConstants.MAX_PAGE_SIZE));
 
         List<Review> reviewList = page.getRecords();
         if (reviewList.isEmpty()) {
-            return Result.ok(new PageResult<>(0L, Collections.emptyList()));
+            return Result.ok(new PageResult<>(page.getTotal(), Collections.emptyList()));
         }
         List<ReviewVO> vos = buildReviewVOS(reviewList, userId);
         return Result.ok(new PageResult<>(page.getTotal(), vos));
@@ -190,22 +219,29 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
             return Result.fail("影评不存在");
         }
         User author = userService.getById(review.getUserId());
+        Movie movie = movieService.getById(review.getMovieId());
+        if (author == null || !Objects.equals(author.getStatus(), SystemConstants.USER_STATUS_NORMAL)
+                || movie == null || !Objects.equals(movie.getStatus(), SystemConstants.MOVIE_STATUS_NORMAL)) {
+            return Result.fail("影评不存在");
+        }
         Set<Long> likeReviewIds = getLikeReviewIds(userId, Set.of(reviewId));
         List<ReviewVO> vos = getReviewVOList(
                 List.of(review),
                 author != null ? Map.of(author.getId(), author) : Collections.emptyMap(),
                 likeReviewIds,
                 userId,
-                getMovieMap(List.of(review))
+                Map.of(movie.getId(), movie)
         );
         return Result.ok(vos.getFirst());
     }
     @Override
     public Result myReviews(Integer current) {
+        current = Pagination.current(current);
         return buildUserReviews(UserHolder.getUser().getId(), current);
     }
     @Override
     public Result getUserReviews(Long userId, Integer current) {
+        current = Pagination.current(current);
         User user = userService.getById(userId);
         if (user == null || !Objects.equals(user.getStatus(), SystemConstants.USER_STATUS_NORMAL)) {
             return Result.fail("用户不存在");
@@ -214,16 +250,37 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
     }
 
     private Result buildUserReviews(Long targetUserId, Integer current) {
-        if (current == null || current < 1) {
-            current = 1;
+        return buildUserReviews(targetUserId, current, null, false);
+    }
+
+    @Override
+    public Result myReviewsCursor(String cursor) {
+        return buildUserReviews(UserHolder.getUser().getId(), 1, cursor, true);
+    }
+
+    @Override
+    public Result getUserReviewsCursor(Long userId, String cursor) {
+        User user = userService.getById(userId);
+        if (user == null || !Objects.equals(user.getStatus(), SystemConstants.USER_STATUS_NORMAL)) {
+            return Result.fail("用户不存在");
         }
+        return buildUserReviews(userId, 1, cursor, true);
+    }
+
+    private Result buildUserReviews(Long targetUserId, Integer current, String cursor, boolean seek) {
+        current = Pagination.current(current);
         Long currentUserId = UserHolder.getUser().getId();
         int size = SystemConstants.MAX_PAGE_SIZE;
-        Page<Review> page = query()
+        var pageQuery = query()
                 .eq("user_id", targetUserId)
                 .eq("status", SystemConstants.REVIEW_STATUS_NORMAL)
                 .orderByDesc("like_count")
-                .page(new Page<>(current, size + 1));
+                .orderByDesc("id");
+        String scope = "user-reviews:" + targetUserId;
+        if (seek && cursor != null && !cursor.isBlank()) {
+            pageQuery.and(w -> SeekCursor.apply(w, cursor, scope, "like_count", "id"));
+        }
+        Page<Review> page = pageQuery.page(Pagination.lookahead(current));
 
         List<Review> reviewList = page.getRecords();
         if (reviewList.isEmpty()) {
@@ -241,7 +298,10 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
         Map<Long, Movie> movieMap = getMovieMap(reviewList);
 
         List<ReviewVO> reviewVOList = getReviewVOList(reviewList, userMap, likeReviewIds, currentUserId, movieMap);
-        return Result.ok(new ScrollResult<>(reviewVOList, hasMore));
+        Review last = reviewList.getLast();
+        hasMore = hasMore && (seek || current < Pagination.MAX_CURRENT);
+        String nextCursor = seek && hasMore ? SeekCursor.encode(scope, last.getLikeCount(), last.getId()) : null;
+        return Result.ok(new ScrollResult<>(reviewVOList, hasMore, nextCursor));
     }
     @Transactional
     @Override
@@ -268,8 +328,7 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
                     throw new BusinessException("更新点赞数量失败");
                 }
                 log.info("取消点赞成功");
-                // 移除缓存
-                stringRedisTemplate.opsForSet().remove(key, userId.toString());
+                cacheAfterCommit.evict("影评点赞状态变更", key);
             }
             else{
                 log.info("取消点赞失败");
@@ -310,12 +369,9 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
                     throw new BusinessException("更新点赞数量失败");
                 }
                 log.info("点赞成功");
-                // 增添缓存
-                stringRedisTemplate.opsForSet().add(key, userId.toString());
-                stringRedisTemplate.expire(key, RedisConstants.LIKE_REVIEW_TTL + RandomUtil.randomInt(10), TimeUnit.MINUTES);
                 Review review = getById(reviewId);
                 if(!Objects.equals(review.getUserId(), userId)){
-                    // 发送点赞消息（事务提交后）
+                    // 发送点赞消息（与业务同事务写入 Outbox）
                     Long reviewUserId = review.getUserId();
                     MessageDTO dto = new MessageDTO();
                     dto.setUserId(reviewUserId);
@@ -324,17 +380,9 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
                     dto.setTargetType(SystemConstants.MESSAGE_TARGET_REVIEW);
                     dto.setTargetId(reviewId);
                     dto.setContent("用户" + userService.getById(userId).getNickname() + "点赞了你的影评");
-                    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                        @Override
-                        public void afterCommit() {
-                            try {
-                                rabbitTemplate.convertAndSend(MQConstants.MESSAGE_EXCHANGE, "message.like.review", dto);
-                            } catch (Exception e) {
-                                log.error("发送点赞影评消息失败: userId={}, reviewId={}", userId, reviewId, e);
-                            }
-                        }
-                    });
+                    outboxService.enqueue(dto, "message.like.review");
                 }
+                cacheAfterCommit.evict("影评点赞状态变更", key);
             }
             else{
                 log.info("点赞失败");
@@ -409,7 +457,7 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
                 throw new BusinessException("更新电影总评分失败");
             }
             log.info("修改成功");
-            stringRedisTemplate.delete(RedisConstants.MOVIE_INFO_KEY + movieId);
+            cacheAfterCommit.evict("修改影评", RedisConstants.MOVIE_INFO_KEY + movieId);
             syncReviewToES(review);
             return Result.ok();
         }
@@ -452,7 +500,7 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
             if(!success1||!success2){
                 throw new BusinessException("更新关联数据失败");
             }
-            // 删除点赞数据和缓存（可能没有点赞记录，不检查返回值）
+            // 删除点赞数据（可能没有点赞记录，不检查返回值）
             likeRecordService.remove(
                     new QueryWrapper<LikeRecord>()
                             .eq("target_id", reviewId)
@@ -462,6 +510,7 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
             List<ReviewComment> comments = reviewCommentMapper.selectList(
                     new QueryWrapper<ReviewComment>().eq("review_id", reviewId)
             );
+            Set<String> cacheKeys = new HashSet<>();
             if (!comments.isEmpty()) {
                 Set<Long> commentIds = comments.stream()
                         .map(ReviewComment::getId)
@@ -471,19 +520,16 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
                                 .in("target_id", commentIds)
                                 .eq("target_type", SystemConstants.TARGET_COMMENT)
                 );
-                commentIds.forEach(id ->
-                        stringRedisTemplate.delete(RedisConstants.LIKE_COMMENT_KEY + id)
-                );
-                int deleted = reviewCommentMapper.delete(
+                commentIds.forEach(id -> cacheKeys.add(RedisConstants.LIKE_COMMENT_KEY + id));
+                // 数据库异常直接向上传播，由事务回滚。
+                reviewCommentMapper.delete(
                         new QueryWrapper<ReviewComment>().eq("review_id", reviewId)
                 );
-                if (deleted == 0) {
-                    throw new BusinessException("级联删除评论失败");
-                }
             }
-            stringRedisTemplate.delete(RedisConstants.LIKE_REVIEW_KEY + reviewId);
-            stringRedisTemplate.opsForZSet().remove(RedisConstants.HOT_REVIEW_KEY,reviewId.toString());
-            stringRedisTemplate.delete(RedisConstants.MOVIE_INFO_KEY + movieId);
+            cacheKeys.add(RedisConstants.LIKE_REVIEW_KEY + reviewId);
+            cacheKeys.add(RedisConstants.HOT_REVIEW_KEY);
+            cacheKeys.add(RedisConstants.MOVIE_INFO_KEY + movieId);
+            cacheAfterCommit.evict("删除影评", cacheKeys.toArray(String[]::new));
             try { reviewSearchRepository.deleteById(reviewId); } catch (Exception e) { log.error("ES 删除影评文档失败: reviewId={}", reviewId, e); }
             log.info("删除成功");
             return Result.ok();
@@ -496,21 +542,20 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
 
     @Override
     public Result hotReviews(Integer current) {
-        if(current==null||current<=0){
-            current = 1;
-        }
+        current = Pagination.current(current);
         // 1. 获取当前用户
         Long userId = UserHolder.getUser().getId();
         // 2. 查询redis
         String key = RedisConstants.HOT_REVIEW_KEY;
         int size = SystemConstants.MAX_PAGE_SIZE;
         long start = (long) (current - 1) * size;
-        long end = start + size - 1;
+        long end = start + size;
         Set<String> setIds = stringRedisTemplate.opsForZSet().reverseRange(key, start,end);
         if(setIds == null || setIds.isEmpty()){
-            return Result.ok(Collections.emptyList());
+            return Result.ok(new ScrollResult<>(Collections.emptyList(), false));
         }
         List<Long> listIds = setIds.stream()
+                .limit(size)
                 .map(Long::valueOf)
                 .toList();
         List<Review> reviewList = listByIds(listIds);
@@ -536,7 +581,7 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
         // 7. 转化为VO
         List<ReviewVO> reviewVOList = getReviewVOList(sortReviewList, userMap, likeReviewIds, userId, movieMap);
         // 8. 判断是否还有下一页
-        boolean hasMore = setIds.size() == size;
+        boolean hasMore = setIds.size() > size;
         return Result.ok(new ScrollResult<>(reviewVOList,hasMore));
     }
     @Override
@@ -573,6 +618,11 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
         String oldKey = RedisConstants.HOT_REVIEW_KEY;
         String newKey = RedisConstants.HOT_REVIEW_KEY + ":temp";
         stringRedisTemplate.delete(newKey);
+        if (hotReviews.isEmpty()) {
+            stringRedisTemplate.delete(oldKey);
+            log.info("更新热门影评缓存成功，当前无可缓存影评");
+            return;
+        }
         for(ReviewHotDTO review:hotReviews){
             stringRedisTemplate.opsForZSet()
                     .add(
@@ -585,6 +635,7 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
         log.info("更新热门影评缓存成功");
     }
     private List<ReviewVO> getReviewVOList(List<Review> reviewList, Map<Long, User> userMap, Set<Long> likeReviewIds, Long userId, Map<Long, Movie> movieMap) {
+        Set<Long> vipUserIds = vipIdentityService.activeUserIds(userMap.keySet());
         return reviewList.stream()
                 .map(
                         review -> {
@@ -595,6 +646,7 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
                                 vo.setUserName(user.getUsername());
                                 vo.setNickName(user.getNickname());
                                 vo.setAvatar(user.getAvatar());
+                                vo.setVip(vipUserIds.contains(user.getId()));
                             }
                             Movie movie = movieMap.get(review.getMovieId());
                             if (movie != null) {
@@ -666,11 +718,9 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
 
     @Override
     public Result searchReviews(String keyword, Integer current, Integer spoiler) {
+        current = Pagination.current(current);
         if (StrUtil.isBlank(keyword)) {
             return Result.ok(new ScrollResult<>(Collections.emptyList(), false));
-        }
-        if (current == null || current < 1) {
-            current = 1;
         }
         int size = SystemConstants.MAX_PAGE_SIZE;
         Long userId = UserHolder.getUser().getId();
@@ -686,7 +736,9 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
             }
             NativeQuery query = NativeQuery.builder()
                     .withQuery(q -> q.bool(bool.build()))
-                    .withPageable(PageRequest.of(current - 1, size + 1))
+                    .withPageable(Pagination.searchLookahead(current))
+                    .withSort(s -> s.score(v -> v.order(co.elastic.clients.elasticsearch._types.SortOrder.Desc)))
+                    .withSort(s -> s.field(v -> v.field("id").order(co.elastic.clients.elasticsearch._types.SortOrder.Desc)))
                     .build();
             SearchHits<ReviewDocument> hits = elasticsearchOperations.search(query, ReviewDocument.class);
             List<Long> ids = hits.getSearchHits().stream()
@@ -709,8 +761,9 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
                     ids.stream().map(reviewMap::get).filter(Objects::nonNull).toList(),
                     userMap, likeIds, userId, movieMap
             );
-            return Result.ok(new ScrollResult<>(vos, hasMore));
+            return Result.ok(new ScrollResult<>(vos, hasMore && current < Pagination.MAX_CURRENT));
         } catch (Exception e) {
+            Pagination.rejectWindowFailure(e);
             log.error("ES 搜索影评失败，降级为 MySQL LIKE 查询: keyword={}", keyword, e);
         }
         Page<Review> page = query()
@@ -719,7 +772,8 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
                 .eq("status", SystemConstants.REVIEW_STATUS_NORMAL)
                 .orderByDesc("like_count")
                 .orderByDesc("create_time")
-                .page(new Page<>(current, size + 1));
+                .orderByDesc("id")
+                .page(Pagination.lookahead(current));
         List<Review> reviewList = page.getRecords();
         if (reviewList.isEmpty()) {
             return Result.ok(new ScrollResult<>(Collections.emptyList(), false));
@@ -729,7 +783,7 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
             reviewList = reviewList.subList(0, size);
         }
         List<ReviewVO> vos = buildReviewVOS(reviewList, userId);
-        return Result.ok(new ScrollResult<>(vos, hasMore));
+        return Result.ok(new ScrollResult<>(vos, hasMore && current < Pagination.MAX_CURRENT));
     }
 
     private  List<ReviewVO> buildReviewVOS (List<Review> reviewList, Long userId) {
@@ -754,4 +808,3 @@ public class ReviewServiceImpl extends ServiceImpl<ReviewMapper, Review> impleme
         }
     }
 }
-

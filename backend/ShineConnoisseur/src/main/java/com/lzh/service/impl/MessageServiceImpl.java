@@ -3,6 +3,7 @@ package com.lzh.service.impl;
 import cn.hutool.core.bean.BeanUtil;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.lzh.utils.Pagination;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.lzh.common.PageResult;
 import com.lzh.common.Result;
@@ -12,6 +13,7 @@ import com.lzh.po.Message;
 import com.lzh.po.User;
 import com.lzh.service.IMessageService;
 import com.lzh.service.IUserService;
+import com.lzh.service.VipIdentityService;
 import com.lzh.utils.SystemConstants;
 import com.lzh.utils.UserHolder;
 import com.lzh.vo.MessageVO;
@@ -31,8 +33,11 @@ public class MessageServiceImpl extends ServiceImpl<MessageMapper, Message> impl
 
     @Resource
     private IUserService userService;
+    @Resource
+    private VipIdentityService vipIdentityService;
     @Override
     public Result listAll(Integer current, Integer type) {
+        current = Pagination.current(current);
         //1.获取当前用户
         Long userId = UserHolder.getUser().getId();
         //2.分页查询
@@ -40,6 +45,7 @@ public class MessageServiceImpl extends ServiceImpl<MessageMapper, Message> impl
                 .eq("user_id", userId)
                 .eq(type != null,"type",type)
                 .orderByDesc("create_time")
+                .orderByDesc("id")
                 .page(new Page<>(current, 10));
         //3.提取发送用户id
         List<Long> fromUserIds = page.getRecords()
@@ -49,14 +55,8 @@ public class MessageServiceImpl extends ServiceImpl<MessageMapper, Message> impl
                 .distinct()
                 .toList();
         //4.批量查询用户
-        if(fromUserIds.isEmpty()){
-            return Result.ok(new PageResult<>(0L,Collections.emptyList()));
-        }
-        List<User> users = userService.listByIds(fromUserIds);
+        List<User> users = fromUserIds.isEmpty() ? Collections.emptyList() : userService.listByIds(fromUserIds);
         //5.转换Map方便获取
-        if(users.isEmpty()){
-            return Result.ok(new PageResult<>(0L,Collections.emptyList()));
-        }
         Map<Long, User> userMap = users.stream()
                 .collect(Collectors.toMap(
                         User::getId,
@@ -69,10 +69,13 @@ public class MessageServiceImpl extends ServiceImpl<MessageMapper, Message> impl
                     MessageVO vo = new MessageVO();
                     BeanUtils.copyProperties(message, vo);
                     //查询发送人
-                    UserDTO fromUserDTO = BeanUtil.copyProperties(userMap.get(message.getFromUserId()), UserDTO.class);
-                    vo.setFromUser(fromUserDTO);
+                    User fromUser = userMap.get(message.getFromUserId());
+                    if (fromUser != null) {
+                        vo.setFromUser(BeanUtil.copyProperties(fromUser, UserDTO.class));
+                    }
                     return vo;
                 }).toList();
+        vipIdentityService.enrich(vos.stream().map(MessageVO::getFromUser).filter(Objects::nonNull).toList());
 
         //7.封装并返回
         PageResult<MessageVO> result = new PageResult<>();

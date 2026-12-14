@@ -10,7 +10,17 @@ import org.apache.ibatis.annotations.Update;
 
 public interface ReviewMapper extends BaseMapper<Review> {
 
-    @Select("SELECT * FROM review WHERE status IN (1, 2) ORDER BY create_time DESC")
+    /** 查询条件和排序由服务端构造，参数由 MyBatis 绑定。 */
+    @Select("SELECT review.* FROM review ${ew.customSqlSegment} LIMIT #{limit}")
+    java.util.List<Review> selectFollowing(
+            @Param("ew") com.baomidou.mybatisplus.core.conditions.Wrapper<Review> wrapper,
+            @Param("limit") int limit);
+
+    /** 排除已评价电影时包含已删除、已封禁影评；这些评分不参与偏好计算。 */
+    @Select("SELECT DISTINCT movie_id FROM review WHERE user_id = #{userId}")
+    java.util.List<Long> selectHistoricalMovieIds(@Param("userId") Long userId);
+
+    @Select("SELECT * FROM review WHERE status IN (1, 2) ORDER BY create_time DESC, id DESC")
     IPage<Review> selectAdminPage(Page<Review> page);
 
     @Select("""
@@ -33,6 +43,7 @@ public interface ReviewMapper extends BaseMapper<Review> {
         spoiler = #{review.spoiler},
         update_time = NOW()
     WHERE id = #{review.id}
+      AND status = 0
 """)
     boolean restoreReview(@Param("review") Review review);
 }

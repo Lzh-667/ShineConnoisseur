@@ -11,6 +11,7 @@ public class SystemConstants {
     public static final int MESSAGE_TYPE_COMMENT = 2;
     public static final int MESSAGE_TYPE_LIKE_COMMENT = 3;
     public static final int MESSAGE_TYPE_REPLY_COMMENT = 4;
+    public static final int MESSAGE_TYPE_REVIEW_PUBLISH = 5;
 
     public static final int MESSAGE_TARGET_USER = 0;
     public static final int MESSAGE_TARGET_REVIEW = 1;
@@ -48,7 +49,9 @@ public class SystemConstants {
     public static final Integer ORDER_STATUS_WAIT_PAY = 5;
     /** 正在向支付渠道关单 */
     public static final Integer ORDER_STATUS_CLOSING = 6;
-    /** 已扣款但本地无法履约，正在进行幂等退款补偿 */
+    /** 用户主动退款或无法履约时的自动退款补偿 */
     public static final Integer ORDER_STATUS_REFUNDING = 7;
+    /** 已验证支付，等待当前用户的退款完成后发放权益 */
+    public static final Integer ORDER_STATUS_PAID_PENDING = 8;
 
 }
