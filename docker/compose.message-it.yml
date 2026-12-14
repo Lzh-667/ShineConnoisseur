@@ -1,0 +1,39 @@
+# 隔离且可随时销毁的消息集成测试环境，不使用应用数据卷或应用队列。
+services:
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:26379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: message_it_root_only
+      MYSQL_DATABASE: shine_message_it
+      MYSQL_USER: message_it
+      MYSQL_PASSWORD: message_it_only
+    ports:
+      - "127.0.0.1:23306:3306"
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: message_it
+      RABBITMQ_DEFAULT_PASS: message_it_only
+      RABBITMQ_DEFAULT_VHOST: /shine-message-it
+    ports:
+      - "127.0.0.1:25672:5672"
+      - "127.0.0.1:25673:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
